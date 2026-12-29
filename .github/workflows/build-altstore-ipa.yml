@@ -10,7 +10,7 @@ on:
 
 jobs:
   build-altstore-ipa:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
 
     steps:
       - name: Clone altstoreio/AltStore (classic) with submodules
@@ -19,8 +19,14 @@ jobs:
 
       - name: Check Xcode environment
         run: |
+          ls -d /Applications/Xcode*.app || true
           xcode-select -p
           xcodebuild -version
+          if [[ -z "${{ inputs.extra_xcodebuild_flags }}" ]] && xcodebuild -version | grep -q "^Xcode 26\."; then
+            echo "AUTO_XCODEBUILD_FLAGS=WARNINGS_AS_ERRORS=-Werror=pointer-arith" >> "$GITHUB_ENV"
+          else
+            echo "AUTO_XCODEBUILD_FLAGS=${{ inputs.extra_xcodebuild_flags }}" >> "$GITHUB_ENV"
+          fi
 
       - name: Apply AltSign PR #68 (fixes -20970)
         working-directory: AltStore
@@ -102,8 +108,6 @@ jobs:
 
       - name: Build AltStore (iOS)
         working-directory: AltStore
-        env:
-          EXTRA_FLAGS: ${{ inputs.extra_xcodebuild_flags }}
         run: |
           # shellcheck disable=SC2086
           xcodebuild \
@@ -114,7 +118,7 @@ jobs:
             -derivedDataPath build-ios \
             IPHONEOS_DEPLOYMENT_TARGET=17.4 \
             CODE_SIGNING_ALLOWED=NO \
-            $EXTRA_FLAGS \
+            $AUTO_XCODEBUILD_FLAGS \
             build
 
       - name: Verify compiled patches and package AltStore.ipa
