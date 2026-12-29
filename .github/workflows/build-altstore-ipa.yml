@@ -6,15 +6,18 @@ on:
       runner:
         description: 'GitHub macOS runner label'
         required: false
-        default: 'macos-15-intel'
+        default: 'macos-15'
       extra_xcodebuild_flags:
         description: 'Optional extra xcodebuild flags (e.g. WARNINGS_AS_ERRORS=-Werror=pointer-arith)'
         required: false
         default: ''
 
+permissions:
+  contents: write
+
 jobs:
   build-altstore-ipa:
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-15' }}
 
     steps:
       - name: Clone altstoreio/AltStore (classic) with submodules
@@ -175,3 +178,12 @@ jobs:
           name: AltStore-ipa
           path: AltStore/out/AltStore.ipa
           if-no-files-found: error
+
+      - name: Publish GitHub Release (ipa-build)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          shasum -a 256 AltStore/out/AltStore.ipa
+          gh release view ipa-build -R "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create ipa-build -R "${{ github.repository }}" --title "Patched AltStore Classic IPA" --notes "Automated CI build (classic + AltSign #68 + AltStore #1929 + X-Apple-I-SRL-NO + DatabaseManager fix)"
+          gh release upload ipa-build AltStore/out/AltStore.ipa -R "${{ github.repository }}" --clobber
