@@ -14,16 +14,17 @@ jobs:
       - name: Clone rileytestut/AltServer-Windows (arm_1.7.5_jayce) & dependencies
         shell: cmd
         run: |
-          git clone --branch arm_1.7.5_jayce --recursive https://github.com/rileytestut/AltServer-Windows.git AltServer-Windows
-          cd AltServer-Windows\Dependencies\libimobiledevice-vs
-          git clone --single-branch --branch msvc/master https://github.com/libimobiledevice-win32/libplist
-          git clone --single-branch --branch msvc/master https://github.com/libimobiledevice-win32/libusbmuxd
+          git clone --branch arm_1.7.5_jayce --recursive https://github.com/rileytestut/AltServer-Windows.git AltServer-Windows && ^
+          cd AltServer-Windows\Dependencies\libimobiledevice-vs && ^
+          git clone --single-branch --branch msvc/master https://github.com/libimobiledevice-win32/libplist && ^
+          git clone --single-branch --branch msvc/master https://github.com/libimobiledevice-win32/libusbmuxd && ^
           git clone --single-branch --branch msvc/master https://github.com/libimobiledevice-win32/libimobiledevice
 
       - name: Apply auth patch (AppleAPI+Authentication.cpp) & verify git diff
         shell: powershell
         run: |
-          python - <<'PY'
+          $ErrorActionPreference = 'Stop'
+          @'
           from pathlib import Path
 
           target = Path(r'AltServer-Windows\AltSign\AppleAPI+Authentication.cpp')
@@ -62,31 +63,42 @@ jobs:
 
           assert (capp_count, srl_send, srl_2fa, xcode_ver) == (3, 1, 1, 1), (capp_count, srl_send, srl_2fa, xcode_ver)
           target.write_bytes(''.join(new_lines).encode('utf-8'))
-          PY
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git -C AltServer-Windows diff -- AltSign/AppleAPI+Authentication.cpp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install vcpkg x86 dependencies
         shell: cmd
         run: |
-          %VCPKG_INSTALLATION_ROOT%\vcpkg integrate install
-          %VCPKG_INSTALLATION_ROOT%\vcpkg install cpprestsdk:x86-windows openssl:x86-windows zlib:x86-windows dirent:x86-windows getopt:x86-windows pthreads:x86-windows
+          if not defined VCPKG_INSTALLATION_ROOT set VCPKG_INSTALLATION_ROOT=C:\vcpkg
+          "%VCPKG_INSTALLATION_ROOT%\vcpkg.exe" integrate install && ^
+          "%VCPKG_INSTALLATION_ROOT%\vcpkg.exe" install cpprestsdk:x86-windows openssl:x86-windows zlib:x86-windows dirent:x86-windows getopt:x86-windows pthreads:x86-windows
 
       - name: Patch Resource.rc, toolsets & stage local SDK path expectations
         shell: powershell
         run: |
-          $rcPath = 'AltServer-Windows\AltServer\Resource.rc'
-          $rc = Get-Content $rcPath -Raw
-          $rc = $rc.Replace('C:\\Users\\Riley\\OneDrive\\Developer\\AltServer\\Resources\\Icon.ico', '..\\Resources\\Icon.ico')
-          $rc = $rc.Replace('C:\\Users\\Riley\\OneDrive\\Developer\\menubaricon_dark.ico', 'MenuBarIcon.ico')
-          Set-Content $rcPath $rc -Encoding UTF8
+          $ErrorActionPreference = 'Stop'
+          @'
+          from pathlib import Path
+
+          rc_path = Path(r'AltServer-Windows\AltServer\Resource.rc')
+          txt = rc_path.read_text(encoding='utf-16')
+          old1 = r'C:\\Users\\Riley\\OneDrive\\Developer\\AltServer\\Resources\\Icon.ico'
+          old2 = r'C:\\Users\\Riley\\OneDrive\\Developer\\menubaricon_dark.ico'
+          assert old1 in txt and old2 in txt, 'Expected icon paths not found in Resource.rc'
+          txt = txt.replace(old1, r'..\\Resources\\Icon.ico').replace(old2, 'MenuBarIcon.ico')
+          rc_path.write_text(txt, encoding='utf-16')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           Write-Host "Using VS at: $vsPath"
-          $propsFiles = Get-ChildItem "$vsPath\MSBuild\Microsoft\VC\*\Platforms\Win32\PlatformToolsets\v14*" -Directory | Select-Object -ExpandProperty Name | Sort-Object -Unique
+          $propsFiles = Get-ChildItem "$vsPath\MSBuild\Microsoft\VC\*\Platforms\Win32\PlatformToolsets\*" -Directory | Select-Object -ExpandProperty Name | Sort-Object -Unique
           Write-Host "Available Win32 toolsets: $($propsFiles -join ', ')"
-          $toolset = if ($propsFiles -contains 'v143') { 'v143' } elseif ($propsFiles -contains 'v145') { 'v145' } else { $propsFiles | Select-Object -Last 1 }
-          Write-Host "Selected toolset: $toolset"
+          $toolset = if ($propsFiles -contains 'v143') { 'v143' } elseif ($propsFiles -contains 'v145') { 'v145' } else { ($propsFiles | Where-Object { $_ -match '^v14\d$' }) | Select-Object -Last 1 }
+          Write-Host "Selected MSVC toolset: $toolset"
 
           $vcxFiles = @(
             'AltServer-Windows\AltServer\AltServer.vcxproj',
@@ -101,47 +113,69 @@ jobs:
             Set-Content $f $txt -Encoding UTF8
           }
 
-          $vcpkgX86 = "$env:VCPKG_INSTALLATION_ROOT\installed\x86-windows"
+          if (-not ($propsFiles -contains 'ClangCL')) {
+            Write-Host "ClangCL not found; falling back ldid.vcxproj to $toolset"
+            $ldidTxt = Get-Content 'AltServer-Windows\ldid\ldid.vcxproj' -Raw
+            $ldidTxt = $ldidTxt -replace '<PlatformToolset>ClangCL</PlatformToolset>', "<PlatformToolset>$toolset</PlatformToolset>"
+            Set-Content 'AltServer-Windows\ldid\ldid.vcxproj' $ldidTxt -Encoding UTF8
+          }
+
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { 'C:\vcpkg' }
+          $vcpkgX86 = "$vcpkgRoot\installed\x86-windows"
           New-Item -ItemType Directory -Force -Path 'C:\Program Files (x86)\OpenSSL-3-Win32\include', 'C:\Program Files (x86)\OpenSSL-3-Win32\lib' | Out-Null
           Copy-Item "$vcpkgX86\include\openssl" 'C:\Program Files (x86)\OpenSSL-3-Win32\include\openssl' -Recurse -Force
           Copy-Item "$vcpkgX86\lib\libssl.lib", "$vcpkgX86\lib\libcrypto.lib" 'C:\Program Files (x86)\OpenSSL-3-Win32\lib\' -Force
           New-Item -ItemType Directory -Force -Path 'C:\Users\User\Documents\vcpkg\packages\cpprestsdk_x86-windows\lib' | Out-Null
           Copy-Item "$vcpkgX86\lib\cpprest*.lib" 'C:\Users\User\Documents\vcpkg\packages\cpprestsdk_x86-windows\lib\' -Force
 
-      - name: Fetch Apple mDNSResponder dns_sd.h & generate dnssd.lib
-        shell: powershell
+      - name: Fetch Apple mDNSResponder dns_sd.h & build x86 stdcall dnssd.lib
+        shell: cmd
         run: |
-          New-Item -ItemType Directory -Force -Path 'C:\Program Files\Bonjour SDK\Include', 'C:\Program Files\Bonjour SDK\Lib\Win32' | Out-Null
-          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/apple-oss-distributions/mDNSResponder/main/mDNSShared/dns_sd.h' -OutFile 'C:\Program Files\Bonjour SDK\Include\dns_sd.h' -UseBasicParsing
-          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/apple-oss-distributions/mDNSResponder/main/mDNSWindows/DLL/dnssd.def' -OutFile 'dnssd.def' -UseBasicParsing
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          $libExe = Get-ChildItem "$vsPath\VC\Tools\MSVC\*\bin\Hostx64\x86\lib.exe" | Select-Object -First 1 -ExpandProperty FullName
-          & $libExe /def:dnssd.def /out:'C:\Program Files\Bonjour SDK\Lib\Win32\dnssd.lib' /machine:x86
+          mkdir "C:\Program Files\Bonjour SDK\Include" 2>nul
+          mkdir "C:\Program Files\Bonjour SDK\Lib\Win32" 2>nul
+          curl -fsSL https://raw.githubusercontent.com/apple-oss-distributions/mDNSResponder/main/mDNSShared/dns_sd.h -o "C:\Program Files\Bonjour SDK\Include\dns_sd.h" || exit /b 1
+          (
+            echo LIBRARY dnssd.dll
+            echo EXPORTS
+            echo     DNSServiceRegister
+            echo     DNSServiceRefSockFD
+          ) > dnssd_min.def || exit /b 1
+          (
+            echo #define _WIN32
+            echo #include "dns_sd.h"
+            echo dnssd_sock_t DNSSD_API DNSServiceRefSockFD^(DNSServiceRef sdRef^) { return -1; }
+            echo DNSServiceErrorType DNSSD_API DNSServiceRegister^(DNSServiceRef *sdRef, DNSServiceFlags flags, uint32_t interfaceIndex, const char *name, const char *regtype, const char *domain, const char *host, uint16_t port, uint16_t txtLen, const void *txtRecord, DNSServiceRegisterReply callBack, void *context^) { return 0; }
+          ) > dnssd_stub.c || exit /b 1
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set VS_PATH=%%i
+          call "%VS_PATH%\VC\Auxiliary\Build\vcvars32.bat" || exit /b 1
+          cl /nologo /c /I"C:\Program Files\Bonjour SDK\Include" dnssd_stub.c || exit /b 1
+          link /nologo /dll /def:dnssd_min.def /out:dnssd_stub.dll /implib:"C:\Program Files\Bonjour SDK\Lib\Win32\dnssd.lib" /machine:x86 dnssd_stub.obj || exit /b 1
+          lib /nologo /list "C:\Program Files\Bonjour SDK\Lib\Win32\dnssd.lib" || exit /b 1
 
       - name: Build AltServer (Release|x86)
         shell: cmd
         run: |
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set VS_PATH=%%i
-          call "%VS_PATH%\VC\Auxiliary\Build\vcvars32.bat"
+          call "%VS_PATH%\VC\Auxiliary\Build\vcvars32.bat" && ^
           msbuild AltServer-Windows\AltServer.sln /t:AltServer /p:Configuration=Release /p:Platform=x86 /m
 
       - name: Stage AltServer.exe and matching CI-built DLLs + check dumpbin dependents
         shell: cmd
         run: |
+          if not defined VCPKG_INSTALLATION_ROOT set VCPKG_INSTALLATION_ROOT=C:\vcpkg
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set VS_PATH=%%i
-          call "%VS_PATH%\VC\Auxiliary\Build\vcvars32.bat"
-          mkdir staged
-          copy AltServer-Windows\Release\AltServer.exe staged\
-          if exist AltServer-Windows\Release\*.dll copy AltServer-Windows\Release\*.dll staged\
-          if exist AltServer-Windows\Win32\Release\*.dll copy AltServer-Windows\Win32\Release\*.dll staged\
-          copy "%VCPKG_INSTALLATION_ROOT%\installed\x86-windows\bin\*.dll" staged\
-          copy AltServer-Windows\Dependencies\Libraries\WinSparkle.dll staged\
-          copy AltServer-Windows\AltServer\MenuBarIcon.ico staged\
-          copy AltServer-Windows\AltServer\MenuBarIcon.png staged\
-          dumpbin /dependents staged\AltServer.exe
-          dumpbin /dependents staged\ldid.dll
-          dumpbin /dependents staged\imobiledevice.dll
+          call "%VS_PATH%\VC\Auxiliary\Build\vcvars32.bat" && ^
+          mkdir staged && ^
+          copy AltServer-Windows\Release\AltServer.exe staged\ && ^
+          (if exist AltServer-Windows\Release\*.dll copy AltServer-Windows\Release\*.dll staged\) && ^
+          (if exist AltServer-Windows\Win32\Release\*.dll copy AltServer-Windows\Win32\Release\*.dll staged\) && ^
+          copy "%VCPKG_INSTALLATION_ROOT%\installed\x86-windows\bin\*.dll" staged\ && ^
+          copy AltServer-Windows\Dependencies\Libraries\WinSparkle.dll staged\ && ^
+          copy AltServer-Windows\AltServer\MenuBarIcon.ico staged\ && ^
+          copy AltServer-Windows\AltServer\MenuBarIcon.png staged\ && ^
+          dumpbin /dependents staged\AltServer.exe && ^
+          dumpbin /dependents staged\ldid.dll && ^
+          dumpbin /dependents staged\imobiledevice.dll && ^
           dir staged
 
       - name: Upload staged AltServer-Patched artifact
