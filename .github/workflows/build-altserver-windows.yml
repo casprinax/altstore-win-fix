@@ -68,10 +68,22 @@ jobs:
           git -C AltServer-Windows diff -- AltSign/AppleAPI+Authentication.cpp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Cache vcpkg x86 packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\vcpkg\installed
+            ${{ runner.temp }}\vcpkg-archives
+          key: vcpkg-x86-cpprest-v1-${{ hashFiles('.github/workflows/build-altserver-windows.yml') }}
+          restore-keys: |
+            vcpkg-x86-cpprest-v1-
+
       - name: Install vcpkg x86 dependencies (with cpprestsdk overlay port)
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
+          $env:VCPKG_DEFAULT_BINARY_CACHE = "$env:RUNNER_TEMP\vcpkg-archives"
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
           $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { 'C:\vcpkg' }
           $overlayPort = Join-Path $PWD 'overlay-ports\cpprestsdk'
           New-Item -ItemType Directory -Force -Path $overlayPort | Out-Null
@@ -125,15 +137,19 @@ jobs:
           foreach ($f in $vcxFiles) {
             $txt = Get-Content $f -Raw
             $txt = $txt -replace '<PlatformToolset>v14[25]</PlatformToolset>', "<PlatformToolset>$toolset</PlatformToolset>"
+            $txt = $txt -replace '<SDLCheck>true</SDLCheck>', '<SDLCheck>false</SDLCheck>'
+            $txt = $txt -replace '<PreprocessorDefinitions>', '<PreprocessorDefinitions>OPENSSL_SUPPRESS_DEPRECATED;'
             Set-Content $f $txt -Encoding UTF8
           }
 
+          $ldidTxt = Get-Content 'AltServer-Windows\ldid\ldid.vcxproj' -Raw
           if (-not ($propsFiles -contains 'ClangCL')) {
             Write-Host "ClangCL not found; falling back ldid.vcxproj to $toolset"
-            $ldidTxt = Get-Content 'AltServer-Windows\ldid\ldid.vcxproj' -Raw
             $ldidTxt = $ldidTxt -replace '<PlatformToolset>ClangCL</PlatformToolset>', "<PlatformToolset>$toolset</PlatformToolset>"
-            Set-Content 'AltServer-Windows\ldid\ldid.vcxproj' $ldidTxt -Encoding UTF8
           }
+          $ldidTxt = $ldidTxt -replace '<SDLCheck>true</SDLCheck>', '<SDLCheck>false</SDLCheck>'
+          $ldidTxt = $ldidTxt -replace '<PreprocessorDefinitions>', '<PreprocessorDefinitions>OPENSSL_SUPPRESS_DEPRECATED;'
+          Set-Content 'AltServer-Windows\ldid\ldid.vcxproj' $ldidTxt -Encoding UTF8
 
           $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { 'C:\vcpkg' }
           $vcpkgX86 = "$vcpkgRoot\installed\x86-windows"
@@ -167,12 +183,15 @@ jobs:
           link /nologo /dll /def:dnssd_min.def /out:dnssd_stub.dll /implib:"C:\Program Files\Bonjour SDK\Lib\Win32\dnssd.lib" /machine:x86 dnssd_stub.obj || exit /b 1
           lib /nologo /list "C:\Program Files\Bonjour SDK\Lib\Win32\dnssd.lib" || exit /b 1
 
-      - name: Build AltServer (Release|x86)
+      - name: Build AltServer (Release|x86 in strict dependency order)
         shell: cmd
         run: |
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set VS_PATH=%%i
-          call "%VS_PATH%\VC\Auxiliary\Build\vcvars32.bat" && ^
-          msbuild AltServer-Windows\AltServer.sln /t:AltServer /p:Configuration=Release /p:Platform=x86 /m
+          call "%VS_PATH%\VC\Auxiliary\Build\vcvars32.bat" || exit /b 1
+          msbuild AltServer-Windows\AltServer.sln /t:plist /p:Configuration=Release /p:Platform=x86 || exit /b 1
+          msbuild AltServer-Windows\AltServer.sln /t:usbmuxd /p:Configuration=Release /p:Platform=x86 || exit /b 1
+          msbuild AltServer-Windows\AltServer.sln /t:imobiledevice /p:Configuration=Release /p:Platform=x86 || exit /b 1
+          msbuild AltServer-Windows\AltServer.sln /t:AltServer /p:Configuration=Release /p:Platform=x86 || exit /b 1
 
       - name: Stage AltServer.exe and matching CI-built DLLs + check dumpbin dependents
         shell: cmd
