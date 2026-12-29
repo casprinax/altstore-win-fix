@@ -3,6 +3,10 @@ name: Build Patched AltStore Classic IPA
 on:
   workflow_dispatch:
     inputs:
+      runner:
+        description: 'GitHub macOS runner label'
+        required: false
+        default: 'macos-15-intel'
       extra_xcodebuild_flags:
         description: 'Optional extra xcodebuild flags (e.g. WARNINGS_AS_ERRORS=-Werror=pointer-arith)'
         required: false
@@ -10,16 +14,20 @@ on:
 
 jobs:
   build-altstore-ipa:
-    runs-on: macos-26-intel
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
 
     steps:
       - name: Clone altstoreio/AltStore (classic) with submodules
         run: |
           git clone --branch classic --recursive https://github.com/altstoreio/AltStore.git AltStore
 
-      - name: Check Xcode environment
+      - name: Select newest Xcode 26.x and check environment
         run: |
           ls -d /Applications/Xcode*.app || true
+          XCODE_26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [[ -n "$XCODE_26" ]]; then
+            sudo xcode-select -s "$XCODE_26/Contents/Developer"
+          fi
           xcode-select -p
           xcodebuild -version
           if [[ -z "${{ inputs.extra_xcodebuild_flags }}" ]] && xcodebuild -version | grep -q "^Xcode 26\."; then
