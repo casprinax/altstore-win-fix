@@ -194,23 +194,29 @@ jobs:
           msbuild AltServer-Windows\AltServer.sln /t:AltServer /p:Configuration=Release /p:Platform=x86 || exit /b 1
 
       - name: Stage AltServer.exe and matching CI-built DLLs + check dumpbin dependents
-        shell: cmd
+        shell: powershell
         run: |
-          if not defined VCPKG_INSTALLATION_ROOT set VCPKG_INSTALLATION_ROOT=C:\vcpkg
-          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set VS_PATH=%%i
-          call "%VS_PATH%\VC\Auxiliary\Build\vcvars32.bat" && ^
-          mkdir staged && ^
-          copy AltServer-Windows\Release\AltServer.exe staged\ && ^
-          (if exist AltServer-Windows\Release\*.dll copy AltServer-Windows\Release\*.dll staged\) && ^
-          (if exist AltServer-Windows\Win32\Release\*.dll copy AltServer-Windows\Win32\Release\*.dll staged\) && ^
-          copy "%VCPKG_INSTALLATION_ROOT%\installed\x86-windows\bin\*.dll" staged\ && ^
-          copy AltServer-Windows\Dependencies\Libraries\WinSparkle.dll staged\ && ^
-          copy AltServer-Windows\AltServer\MenuBarIcon.ico staged\ && ^
-          copy AltServer-Windows\AltServer\MenuBarIcon.png staged\ && ^
-          dumpbin /dependents staged\AltServer.exe && ^
-          dumpbin /dependents staged\ldid.dll && ^
-          dumpbin /dependents staged\imobiledevice.dll && ^
-          dir staged
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path staged | Out-Null
+          Copy-Item 'AltServer-Windows\Release\AltServer.exe' staged\ -Force
+          Get-ChildItem 'AltServer-Windows\Release\*.dll' -ErrorAction SilentlyContinue | Copy-Item -Destination staged\ -Force
+          Get-ChildItem 'AltServer-Windows\Win32\Release\*.dll' -ErrorAction SilentlyContinue | Copy-Item -Destination staged\ -Force
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { 'C:\vcpkg' }
+          Get-ChildItem "$vcpkgRoot\installed\x86-windows\bin\*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination staged\ -Force
+          Copy-Item 'AltServer-Windows\Dependencies\Libraries\WinSparkle.dll' staged\ -Force
+          Copy-Item 'AltServer-Windows\AltServer\MenuBarIcon.ico' staged\ -Force
+          Copy-Item 'AltServer-Windows\AltServer\MenuBarIcon.png' staged\ -Force
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem "$vsPath\VC\Tools\MSVC\*\bin\Hostx64\x86\dumpbin.exe" | Select-Object -First 1 -ExpandProperty FullName
+          foreach ($bin in @('staged\AltServer.exe', 'staged\ldid.dll', 'staged\imobiledevice.dll', 'staged\usbmuxd.dll', 'staged\plist.dll')) {
+            if (Test-Path $bin) {
+              Write-Host "=== $bin ==="
+              & $dumpbin /dependents $bin
+            }
+          }
+          Get-ChildItem staged | Select-Object Name, Length | Format-Table -AutoSize
 
       - name: Upload staged AltServer-Patched artifact
         uses: actions/upload-artifact@v4
