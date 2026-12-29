@@ -68,12 +68,27 @@ jobs:
           git -C AltServer-Windows diff -- AltSign/AppleAPI+Authentication.cpp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Install vcpkg x86 dependencies
-        shell: cmd
+      - name: Install vcpkg x86 dependencies (with cpprestsdk overlay port)
+        shell: powershell
         run: |
-          if not defined VCPKG_INSTALLATION_ROOT set VCPKG_INSTALLATION_ROOT=C:\vcpkg
-          "%VCPKG_INSTALLATION_ROOT%\vcpkg.exe" integrate install && ^
-          "%VCPKG_INSTALLATION_ROOT%\vcpkg.exe" install cpprestsdk:x86-windows openssl:x86-windows zlib:x86-windows dirent:x86-windows getopt:x86-windows pthreads:x86-windows
+          $ErrorActionPreference = 'Stop'
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { 'C:\vcpkg' }
+          $overlayPort = Join-Path $PWD 'overlay-ports\cpprestsdk'
+          New-Item -ItemType Directory -Force -Path $overlayPort | Out-Null
+          $baseUrl = 'https://raw.githubusercontent.com/microsoft/vcpkg/d015e31e90838a4c9dfa3eed45979bc70d9357fc/ports/cpprestsdk'
+          $portFiles = @(
+            'fix-asio-error.patch','fix-clang-dllimport.patch','fix-find-openssl.patch',
+            'fix-incomplete-json-value.patch','fix-narrowing.patch','fix-uwp.patch',
+            'portfile.cmake','remove-openprot-1844.diff','remove-stdext-checked-array-iterator-1836.patch',
+            'test.patch','vcpkg.json'
+          )
+          foreach ($f in $portFiles) {
+            Invoke-WebRequest -Uri "$baseUrl/$f" -OutFile (Join-Path $overlayPort $f) -UseBasicParsing
+          }
+          & "$vcpkgRoot\vcpkg.exe" integrate install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$vcpkgRoot\vcpkg.exe" install --overlay-ports=overlay-ports cpprestsdk:x86-windows openssl:x86-windows zlib:x86-windows dirent:x86-windows getopt:x86-windows pthreads:x86-windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Patch Resource.rc, toolsets & stage local SDK path expectations
         shell: powershell
