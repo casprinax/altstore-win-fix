@@ -15,17 +15,38 @@ on:
 permissions:
   contents: write
 
+env:
+  # Upstream altstoreio/AltStore (classic) HEAD as of 2026-12-30T00:36:13Z:
+  # includes 559d1774 (-20970 / AltSign PR #68) and bc46c152 (-29004 / based on PR #1929).
+  ALTSTORE_SHA: 'bc46c15220672b0ea437326ce7f6b63b9fbe162c'
+  # Direct child of AltSign PR #68 (eb591ecc515646c426a45109bde78b37d4883bea);
+  # adds "X-Apple-I-SRL-NO": anisetteData.deviceSerialNumber.
+  ALTSIGN_SHA: '6611d8f7dc3ccea39341532076927f654e86240e'
+
 jobs:
   build-altstore-ipa:
     runs-on: ${{ inputs.runner || 'macos-15' }}
 
     steps:
-      - name: Clone altstoreio/AltStore (classic) with submodules
+      - name: Clone pinned altstoreio/AltStore and verify exact SHAs
         run: |
-          git clone --branch classic --recursive https://github.com/altstoreio/AltStore.git AltStore
+          set -euo pipefail
+          echo "GITHUB_RUN_ID=${{ github.run_id }}"
+          git clone --no-checkout https://github.com/altstoreio/AltStore.git AltStore
+          cd AltStore
+          git checkout --detach "$ALTSTORE_SHA"
+          git submodule update --init --recursive
+
+          ACTUAL_ALTSTORE="$(git rev-parse HEAD)"
+          ACTUAL_ALTSIGN="$(git -C Dependencies/AltSign rev-parse HEAD)"
+          echo "AltStore HEAD: $ACTUAL_ALTSTORE"
+          echo "AltSign  HEAD: $ACTUAL_ALTSIGN"
+          test "$ACTUAL_ALTSTORE" = "$ALTSTORE_SHA"
+          test "$ACTUAL_ALTSIGN" = "$ALTSIGN_SHA"
 
       - name: Select newest Xcode 26.x and check environment
         run: |
+          set -euo pipefail
           ls -d /Applications/Xcode*.app || true
           XCODE_26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
           if [[ -n "$XCODE_26" ]]; then
@@ -39,41 +60,10 @@ jobs:
             echo "AUTO_XCODEBUILD_FLAGS=${{ inputs.extra_xcodebuild_flags }}" >> "$GITHUB_ENV"
           fi
 
-      - name: Apply AltSign PR #68 (fixes -20970)
-        working-directory: AltStore
-        run: |
-          cd Dependencies/AltSign
-          git fetch origin pull/68/head:pr-68
-          git switch pr-68
-          git submodule update --init --recursive
-
-      - name: Apply AltStore PR #1929 and X-Apple-I-SRL-NO header (fixes -29004)
-        working-directory: AltStore
-        run: |
-          curl -fsSL https://github.com/altstoreio/AltStore/pull/1929.diff | git apply
-
-          python3 - <<'PY'
-          from pathlib import Path
-
-          auth_file = Path("Dependencies/AltSign/AltSign/Sources/ALTAppleAPI+Authentication.swift")
-          lines = auth_file.read_text(encoding="utf-8").splitlines(keepends=True)
-          new_lines = []
-          inserted = 0
-          for line in lines:
-              new_lines.append(line)
-              if '"X-Apple-Client-App-Name": "Xcode",' in line:
-                  indent = line[:len(line) - len(line.lstrip())]
-                  new_lines.append(f'{indent}"X-Apple-I-SRL-NO": "C02000000000",\n')
-                  inserted += 1
-          if inserted != 2:
-              raise SystemExit(f"Unexpected X-Apple-I-SRL-NO insertion count: {inserted} (expected 2)")
-          auth_file.write_text("".join(new_lines), encoding="utf-8")
-          print(f"Added X-Apple-I-SRL-NO header in {inserted} places.")
-          PY
-
       - name: Patch DatabaseManager.swift (fixes Code=512 / Code=22 on launch)
         working-directory: AltStore
         run: |
+          set -euo pipefail
           python3 - <<'PY'
           from pathlib import Path
 
@@ -86,10 +76,12 @@ jobs:
           db_file.write_text(content.replace(old_guard, new_guard, 1), encoding="utf-8")
           print("Patched DatabaseManager.swift successfully.")
           PY
+          git diff -- AltStoreCore/Model/DatabaseManager.swift
 
       - name: Remove duplicate AltSign-Dynamic references in project.pbxproj
         working-directory: AltStore
         run: |
+          set -euo pipefail
           python3 - <<'PY'
           from pathlib import Path
 
@@ -106,10 +98,12 @@ jobs:
           pbx.write_text("".join(new_lines), encoding="utf-8")
           print(f"Removed {removed} duplicate AltSign-Dynamic lines.")
           PY
+          git diff -- AltStore.xcodeproj/project.pbxproj
 
       - name: Repack Dependencies/libcurl/libcurl.a (arm64)
         working-directory: AltStore
         run: |
+          set -euo pipefail
           rm -rf o thin.a
           mkdir o
           lipo Dependencies/libcurl/libcurl.a -thin arm64 -output thin.a
@@ -120,6 +114,7 @@ jobs:
       - name: Build AltStore (iOS)
         working-directory: AltStore
         run: |
+          set -euo pipefail
           # shellcheck disable=SC2086
           xcodebuild \
             -workspace AltStore.xcworkspace \
@@ -132,26 +127,25 @@ jobs:
             $AUTO_XCODEBUILD_FLAGS \
             build
 
-      - name: Verify compiled patches and package AltStore.ipa
+      - name: Verify compiled patches, versions, and package run-ID-tagged IPA
         working-directory: AltStore
         run: |
+          set -euo pipefail
           APP_PATH="$PWD/build-ios/Build/Products/Release-iphoneos/AltStore.app"
-          for token in "X-Apple-Client-App-Name" "X-Apple-I-SRL-NO" "MacBookPro17,1" "CFNetwork/3896"; do
-            if ! grep -aq "$token" "$APP_PATH/AltStore" "$APP_PATH/Frameworks/AltStoreCore.framework/AltStoreCore"; then
-              echo "ERROR: '$token' missing in AltStore.app!"
+          BINARIES=("$APP_PATH/AltStore" "$APP_PATH/Frameworks/AltStoreCore.framework/AltStoreCore")
+          if [[ -f "$APP_PATH/Frameworks/AltSign.framework/AltSign" ]]; then
+            BINARIES+=("$APP_PATH/Frameworks/AltSign.framework/AltSign")
+          fi
+          for token in "X-Apple-Client-App-Name" "X-Apple-I-SRL-NO" "Mac16,6" "CFNetwork/3896" "C02LKHBBFD57"; do
+            if ! grep -aq "$token" "${BINARIES[@]}"; then
+              echo "ERROR: '$token' missing in AltStore.app binaries!"
               exit 1
             fi
           done
-          echo "Verified: All patches present in AltStore.app."
+          echo "Verified: All upstream patches present in AltStore.app."
 
-          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.3.4" "$APP_PATH/Info.plist"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 76" "$APP_PATH/Info.plist"
-
-          shopt -s nullglob
-          for appex in "$APP_PATH"/PlugIns/*.appex; do
-            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.3.4" "$appex/Info.plist"
-            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 76" "$appex/Info.plist"
-          done
+          echo "CFBundleShortVersionString=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")"
+          echo "CFBundleVersion=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PATH/Info.plist")"
 
           for fw in "$APP_PATH"/Frameworks/*; do
             codesign -f -s - "$fw"
@@ -167,23 +161,34 @@ jobs:
             --entitlements "AltStore/AltStore.entitlements" \
             "$APP_PATH"
 
+          IPA_NAME="AltStore-run-${{ github.run_id }}.ipa"
           mkdir -p out Payload
           ditto "$APP_PATH" "Payload/AltStore.app"
-          zip -qry "out/AltStore.ipa" Payload
-          unzip -l "out/AltStore.ipa" | head -n 30
+          zip -qry "out/${IPA_NAME}" Payload
+          unzip -l "out/${IPA_NAME}" | head -n 30
+          echo "IPA_FILE=out/${IPA_NAME}" >> "$GITHUB_ENV"
+          echo "IPA_NAME=${IPA_NAME}" >> "$GITHUB_ENV"
+          echo "=== AUDIT SUMMARY ==="
+          echo "GITHUB_RUN_ID=${{ github.run_id }}"
+          echo "ALTSTORE_HEAD=$(git rev-parse HEAD)"
+          echo "ALTSIGN_HEAD=$(git -C Dependencies/AltSign rev-parse HEAD)"
+          shasum -a 256 "out/${IPA_NAME}"
 
-      - name: Upload AltStore.ipa artifact
+      - name: Upload run-ID-tagged IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AltStore-ipa
-          path: AltStore/out/AltStore.ipa
+          name: AltStore-ipa-run-${{ github.run_id }}
+          path: AltStore/${{ env.IPA_FILE }}
           if-no-files-found: error
 
-      - name: Publish GitHub Release (ipa-build)
+      - name: Publish unique GitHub Release (no overwrite)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          shasum -a 256 AltStore/out/AltStore.ipa
-          gh release view ipa-build -R "${{ github.repository }}" >/dev/null 2>&1 || \
-            gh release create ipa-build -R "${{ github.repository }}" --title "Patched AltStore Classic IPA" --notes "Automated CI build (classic + AltSign #68 + AltStore #1929 + X-Apple-I-SRL-NO + DatabaseManager fix)"
-          gh release upload ipa-build AltStore/out/AltStore.ipa -R "${{ github.repository }}" --clobber
+          set -euo pipefail
+          TAG="ipa-build-${{ github.run_id }}"
+          gh release create "$TAG" "AltStore/${{ env.IPA_FILE }}" \
+            -R "${{ github.repository }}" \
+            --title "AltStore Classic IPA (run ${{ github.run_id }})" \
+            --notes "Pinned CI build run ${{ github.run_id }}: AltStore=${ALTSTORE_SHA}, AltSign=${ALTSIGN_SHA}, DatabaseManager launch-crash guard, AltSign-Dynamic dedup, libcurl.a arm64 repack."
+          shasum -a 256 "AltStore/${{ env.IPA_FILE }}"
