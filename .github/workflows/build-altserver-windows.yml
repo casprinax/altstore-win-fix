@@ -6,6 +6,17 @@ on:
 permissions:
   contents: write
 
+env:
+  ALTSERVER_WINDOWS_SHA: 'bd3d7abc58abf6bd332ed256d15307839e498711'
+  LIBIMOBILEDEVICE_VS_SHA: 'd4016fabcf9be2c45255da7a7bda6a87a47df998'
+  DIRENT_SHA: 'c885633e126a3a949ec0497273ec13e2c03e862c'
+  LIBPLIST_SHA: '1a9eab92b966f1b2f2ab41844721bf54bcc7a1a3'
+  LIBUSBMUXD_SHA: 'ac86b23f57879b8b702f3712ba66729008d059a3'
+  LIBIMOBILEDEVICE_SHA: '0d4a7e905baeadafa098e629a5241fac6fbf7d24'
+  MDNSRESPONDER_SHA: 'd4658af3f5f291311c6aee4210aa6d39bda82bbe'
+  DNS_SD_H_SHA256: '5d0ca50f207f6eb02e09d743f9b65d2ade65e8f81862dcd3703845b4fe87a9c1'
+  VCPKG_CPPREST_SHA: 'd015e31e90838a4c9dfa3eed45979bc70d9357fc'
+
 jobs:
   build-altserver-windows:
     runs-on: windows-latest
@@ -14,16 +25,39 @@ jobs:
       - name: Checkout workflow & patches repo
         uses: actions/checkout@v4
 
-      - name: Clone rileytestut/AltServer-Windows (arm_1.7.5_jayce) & dependencies
-        shell: cmd
+      - name: Clone pinned rileytestut/AltServer-Windows & dependencies and verify SHAs
+        shell: powershell
         run: |
-          git clone --branch arm_1.7.5_jayce --recursive https://github.com/rileytestut/AltServer-Windows.git AltServer-Windows && ^
-          cd AltServer-Windows\Dependencies\libimobiledevice-vs && ^
-          git clone --single-branch --branch msvc/master https://github.com/libimobiledevice-win32/libplist && ^
-          git clone --single-branch --branch msvc/master https://github.com/libimobiledevice-win32/libusbmuxd && ^
-          git clone --single-branch --branch msvc/master https://github.com/libimobiledevice-win32/libimobiledevice
+          $ErrorActionPreference = 'Stop'
+          Write-Host "GITHUB_RUN_ID=${{ github.run_id }}"
 
-      - name: Apply auth patch + AnisetteDataManager C4715 fix & verify git diff
+          function Clone-Pinned($url, $dest, $sha) {
+            git clone --no-checkout $url $dest
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git -C $dest checkout --detach $sha
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $actual = (git -C $dest rev-parse HEAD).Trim()
+            Write-Host "$dest HEAD: $actual"
+            if ($actual -ne $sha) { throw "SHA mismatch for ${dest}: expected $sha, got $actual" }
+          }
+
+          Clone-Pinned 'https://github.com/rileytestut/AltServer-Windows.git' 'AltServer-Windows' $env:ALTSERVER_WINDOWS_SHA
+          git -C AltServer-Windows submodule update --init --recursive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $subImd = (git -C 'AltServer-Windows\Dependencies\libimobiledevice-vs' rev-parse HEAD).Trim()
+          $subDir = (git -C 'AltServer-Windows\Dependencies\dirent' rev-parse HEAD).Trim()
+          Write-Host "AltServer-Windows/Dependencies/libimobiledevice-vs HEAD: $subImd"
+          Write-Host "AltServer-Windows/Dependencies/dirent HEAD: $subDir"
+          if ($subImd -ne $env:LIBIMOBILEDEVICE_VS_SHA) { throw "Submodule mismatch libimobiledevice-vs: $subImd" }
+          if ($subDir -ne $env:DIRENT_SHA) { throw "Submodule mismatch dirent: $subDir" }
+
+          $depsRoot = 'AltServer-Windows\Dependencies\libimobiledevice-vs'
+          Clone-Pinned 'https://github.com/libimobiledevice-win32/libplist.git' "$depsRoot\libplist" $env:LIBPLIST_SHA
+          Clone-Pinned 'https://github.com/libimobiledevice-win32/libusbmuxd.git' "$depsRoot\libusbmuxd" $env:LIBUSBMUXD_SHA
+          Clone-Pinned 'https://github.com/libimobiledevice-win32/libimobiledevice.git' "$depsRoot\libimobiledevice" $env:LIBIMOBILEDEVICE_SHA
+
+      - name: Apply auth patch (matching AltSign 6611d8f7 serial) + AnisetteDataManager C4715 fix & verify git diff
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -48,14 +82,14 @@ jobs:
                   new_lines.append(f'{indent}{{L"X-Apple-App-Info", L"com.apple.gs.xcode.auth"}},{nl}')
                   new_lines.append(f'{indent}{{L"X-Apple-Client-App-Name", L"Xcode"}},{nl}')
                   new_lines.append(f'{indent}{{L"X-Apple-I-Client-Bundle-Id", L"com.apple.dt.Xcode"}},{nl}')
-                  new_lines.append(f'{indent}{{L"X-Apple-I-SRL-NO", L"C02000000000"}}{nl}')
+                  new_lines.append(f'{indent}{{L"X-Apple-I-SRL-NO", WideStringFromString(anisetteData->deviceSerialNumber())}}{nl}')
                   srl_send += 1
               elif '{L"X-Apple-App-Info", L"com.apple.gs.xcode.auth"},' in line:
                   new_lines.append(line)
                   indent = line[:len(line) - len(line.lstrip())]
                   new_lines.append(f'{indent}{{L"X-Apple-Client-App-Name", L"Xcode"}},{nl}')
                   new_lines.append(f'{indent}{{L"X-Apple-I-Client-Bundle-Id", L"com.apple.dt.Xcode"}},{nl}')
-                  new_lines.append(f'{indent}{{L"X-Apple-I-SRL-NO", L"C02000000000"}},{nl}')
+                  new_lines.append(f'{indent}{{L"X-Apple-I-SRL-NO", WideStringFromString(anisetteData->deviceSerialNumber())}},{nl}')
                   srl_2fa += 1
               elif '{L"X-Xcode-Version", L"11.2 (11B41)"},' in line:
                   indent = line[:len(line) - len(line.lstrip())]
@@ -90,7 +124,7 @@ jobs:
           restore-keys: |
             vcpkg-x86-cpprest-v1-
 
-      - name: Install vcpkg x86 dependencies (with cpprestsdk overlay port)
+      - name: Install vcpkg x86 dependencies (with pinned cpprestsdk overlay port)
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -99,7 +133,8 @@ jobs:
           $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { 'C:\vcpkg' }
           $overlayPort = Join-Path $PWD 'overlay-ports\cpprestsdk'
           New-Item -ItemType Directory -Force -Path $overlayPort | Out-Null
-          $baseUrl = 'https://raw.githubusercontent.com/microsoft/vcpkg/d015e31e90838a4c9dfa3eed45979bc70d9357fc/ports/cpprestsdk'
+          Write-Host "vcpkg cpprestsdk overlay commit: $env:VCPKG_CPPREST_SHA"
+          $baseUrl = "https://raw.githubusercontent.com/microsoft/vcpkg/$env:VCPKG_CPPREST_SHA/ports/cpprestsdk"
           $portFiles = @(
             'fix-asio-error.patch','fix-clang-dllimport.patch','fix-find-openssl.patch',
             'fix-incomplete-json-value.patch','fix-narrowing.patch','fix-uwp.patch',
@@ -107,7 +142,9 @@ jobs:
             'test.patch','vcpkg.json'
           )
           foreach ($f in $portFiles) {
-            Invoke-WebRequest -Uri "$baseUrl/$f" -OutFile (Join-Path $overlayPort $f) -UseBasicParsing
+            $out = Join-Path $overlayPort $f
+            Invoke-WebRequest -Uri "$baseUrl/$f" -OutFile $out -UseBasicParsing
+            Write-Host "  $f sha256=$((Get-FileHash $out -Algorithm SHA256).Hash.ToLower())"
           }
           & "$vcpkgRoot\vcpkg.exe" integrate install
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -171,29 +208,38 @@ jobs:
           New-Item -ItemType Directory -Force -Path 'C:\Users\User\Documents\vcpkg\packages\cpprestsdk_x86-windows\lib' | Out-Null
           Copy-Item "$vcpkgX86\lib\cpprest*.lib" 'C:\Users\User\Documents\vcpkg\packages\cpprestsdk_x86-windows\lib\' -Force
 
-      - name: Fetch Apple mDNSResponder dns_sd.h & build x86 stdcall dnssd.lib
-        shell: cmd
+      - name: Fetch pinned Apple mDNSResponder dns_sd.h & build x86 stdcall dnssd.lib
+        shell: powershell
         run: |
-          mkdir "C:\Program Files\Bonjour SDK\Include" 2>nul
-          mkdir "C:\Program Files\Bonjour SDK\Lib\Win32" 2>nul
-          curl -fsSL https://raw.githubusercontent.com/apple-oss-distributions/mDNSResponder/main/mDNSShared/dns_sd.h -o "C:\Program Files\Bonjour SDK\Include\dns_sd.h" || exit /b 1
-          (
-            echo LIBRARY dnssd.dll
-            echo EXPORTS
-            echo     DNSServiceRegister
-            echo     DNSServiceRefSockFD
-          ) > dnssd_min.def || exit /b 1
-          (
-            echo #define _WIN32
-            echo #include "dns_sd.h"
-            echo dnssd_sock_t DNSSD_API DNSServiceRefSockFD^(DNSServiceRef sdRef^) { return -1; }
-            echo DNSServiceErrorType DNSSD_API DNSServiceRegister^(DNSServiceRef *sdRef, DNSServiceFlags flags, uint32_t interfaceIndex, const char *name, const char *regtype, const char *domain, const char *host, uint16_t port, uint16_t txtLen, const void *txtRecord, DNSServiceRegisterReply callBack, void *context^) { return 0; }
-          ) > dnssd_stub.c || exit /b 1
-          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set VS_PATH=%%i
-          call "%VS_PATH%\VC\Auxiliary\Build\vcvars32.bat" || exit /b 1
-          cl /nologo /c /I"C:\Program Files\Bonjour SDK\Include" dnssd_stub.c || exit /b 1
-          link /nologo /dll /def:dnssd_min.def /out:dnssd_stub.dll /implib:"C:\Program Files\Bonjour SDK\Lib\Win32\dnssd.lib" /machine:x86 dnssd_stub.obj || exit /b 1
-          lib /nologo /list "C:\Program Files\Bonjour SDK\Lib\Win32\dnssd.lib" || exit /b 1
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'C:\Program Files\Bonjour SDK\Include', 'C:\Program Files\Bonjour SDK\Lib\Win32' | Out-Null
+          $dnsUrl = "https://raw.githubusercontent.com/apple-oss-distributions/mDNSResponder/$env:MDNSRESPONDER_SHA/mDNSShared/dns_sd.h"
+          $dnsOut = 'C:\Program Files\Bonjour SDK\Include\dns_sd.h'
+          curl.exe -fsSL $dnsUrl -o $dnsOut
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $actualDnsHash = (Get-FileHash $dnsOut -Algorithm SHA256).Hash.ToLower()
+          Write-Host "mDNSResponder SHA: $env:MDNSRESPONDER_SHA"
+          Write-Host "dns_sd.h SHA256:   $actualDnsHash"
+          if ($actualDnsHash -ne $env:DNS_SD_H_SHA256) { throw "dns_sd.h SHA256 mismatch: expected $env:DNS_SD_H_SHA256, got $actualDnsHash" }
+
+          @"
+          LIBRARY dnssd.dll
+          EXPORTS
+              DNSServiceRegister
+              DNSServiceRefSockFD
+          "@ | Set-Content -Path dnssd_min.def -Encoding ASCII
+
+          @"
+          #define _WIN32
+          #include "dns_sd.h"
+          dnssd_sock_t DNSSD_API DNSServiceRefSockFD(DNSServiceRef sdRef) { return -1; }
+          DNSServiceErrorType DNSSD_API DNSServiceRegister(DNSServiceRef *sdRef, DNSServiceFlags flags, uint32_t interfaceIndex, const char *name, const char *regtype, const char *domain, const char *host, uint16_t port, uint16_t txtLen, const void *txtRecord, DNSServiceRegisterReply callBack, void *context) { return 0; }
+          "@ | Set-Content -Path dnssd_stub.c -Encoding ASCII
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          cmd /c "call `"$vsPath\VC\Auxiliary\Build\vcvars32.bat`" && cl /nologo /c /I`"C:\Program Files\Bonjour SDK\Include`" dnssd_stub.c && link /nologo /dll /def:dnssd_min.def /out:dnssd_stub.dll /implib:`"C:\Program Files\Bonjour SDK\Lib\Win32\dnssd.lib`" /machine:x86 dnssd_stub.obj && lib /nologo /list `"C:\Program Files\Bonjour SDK\Lib\Win32\dnssd.lib`""
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build AltServer (Release|x86 in strict dependency order)
         shell: cmd
@@ -222,7 +268,7 @@ jobs:
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           $dumpbin = Get-ChildItem "$vsPath\VC\Tools\MSVC\*\bin\Hostx64\x86\dumpbin.exe" | Select-Object -First 1 -ExpandProperty FullName
-          foreach ($bin in @('staged\AltServer.exe', 'staged\ldid.dll', 'staged\imobiledevice.dll', 'staged\usbmuxd.dll', 'staged\plist.dll')) {
+          foreach ($bin in @('staged\AltServer.exe', 'staged\ldid.dll', 'staged\imobiledevice.dll', 'staged\usbmuxd.dll', 'staged\plist.dll', 'staged\cpprest_2_10.dll')) {
             if (Test-Path $bin) {
               Write-Host "=== $bin ==="
               & $dumpbin /dependents $bin
@@ -230,29 +276,34 @@ jobs:
           }
           Get-ChildItem staged | Select-Object Name, Length | Format-Table -AutoSize
 
-      - name: Upload staged AltServer-Patched artifact
+      - name: Upload run-ID-tagged AltServer-Patched artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AltServer-Windows-Release-x86
+          name: AltServer-Windows-Release-x86-run-${{ github.run_id }}
           path: staged/
           if-no-files-found: error
 
-      - name: Package zip & publish GitHub Release (windows-build)
+      - name: Package zip & publish unique GitHub Release (no overwrite)
         shell: powershell
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
-          Compress-Archive -Path 'staged\*' -DestinationPath 'AltServer-Windows-Release-x86.zip' -Force
-          $hash = (Get-FileHash 'AltServer-Windows-Release-x86.zip' -Algorithm SHA256).Hash
-          Write-Host "SHA256 AltServer-Windows-Release-x86.zip: $hash"
-          $ErrorActionPreference = 'Continue'
-          gh release view windows-build -R "${{ github.repository }}" >$null 2>$null
-          $exists = ($LASTEXITCODE -eq 0)
-          $ErrorActionPreference = 'Stop'
-          if (-not $exists) {
-            gh release create windows-build -R "${{ github.repository }}" --title "Patched AltServer-Windows" --notes "Automated CI build (arm_1.7.5_jayce + Issue #1922 auth patch + C4715 return true fix)"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          gh release upload windows-build 'AltServer-Windows-Release-x86.zip' -R "${{ github.repository }}" --clobber
+          $zipName = "AltServer-Windows-Release-x86-run-${{ github.run_id }}.zip"
+          Compress-Archive -Path 'staged\*' -DestinationPath $zipName -Force
+          $hash = (Get-FileHash $zipName -Algorithm SHA256).Hash.ToLower()
+          Write-Host "=== AUDIT SUMMARY ==="
+          Write-Host "GITHUB_RUN_ID=${{ github.run_id }}"
+          Write-Host "ALTSERVER_WINDOWS_SHA=$env:ALTSERVER_WINDOWS_SHA"
+          Write-Host "LIBIMOBILEDEVICE_VS_SHA=$env:LIBIMOBILEDEVICE_VS_SHA"
+          Write-Host "DIRENT_SHA=$env:DIRENT_SHA"
+          Write-Host "LIBPLIST_SHA=$env:LIBPLIST_SHA"
+          Write-Host "LIBUSBMUXD_SHA=$env:LIBUSBMUXD_SHA"
+          Write-Host "LIBIMOBILEDEVICE_SHA=$env:LIBIMOBILEDEVICE_SHA"
+          Write-Host "MDNSRESPONDER_SHA=$env:MDNSRESPONDER_SHA"
+          Write-Host "VCPKG_CPPREST_SHA=$env:VCPKG_CPPREST_SHA"
+          Write-Host "ZIP_NAME=$zipName"
+          Write-Host "SHA256 $zipName`: $hash"
+          $tag = "windows-build-${{ github.run_id }}"
+          gh release create $tag $zipName -R "${{ github.repository }}" --title "Patched AltServer-Windows (run ${{ github.run_id }})" --notes "Pinned CI build run ${{ github.run_id }} (AltServer-Windows=$env:ALTSERVER_WINDOWS_SHA, AltSign 6611d8f7-equivalent dynamic deviceSerialNumber header, C4715 fix)."
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
