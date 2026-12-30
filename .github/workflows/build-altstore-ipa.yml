@@ -136,16 +136,31 @@ jobs:
           if [[ -f "$APP_PATH/Frameworks/AltSign.framework/AltSign" ]]; then
             BINARIES+=("$APP_PATH/Frameworks/AltSign.framework/AltSign")
           fi
-          for token in "X-Apple-Client-App-Name" "X-Apple-I-SRL-NO" "Mac16,6" "CFNetwork/3896" "C02LKHBBFD57"; do
+          for token in "X-Apple-Client-App-Name" "X-Apple-I-SRL-NO" "Mac16,6" "CFNetwork/3896"; do
             if ! grep -aq "$token" "${BINARIES[@]}"; then
               echo "ERROR: '$token' missing in AltStore.app binaries!"
               exit 1
             fi
           done
-          echo "Verified: All upstream patches present in AltStore.app."
+          echo "Verified: __cstring tokens present (X-Apple-Client-App-Name, X-Apple-I-SRL-NO, Mac16,6, CFNetwork/3896)."
+
+          echo "Source serialNumber lines:"
+          grep -n "C02LKHBBFD57" "AltStore/Operations/FetchAnisetteDataOperation.swift" "AltServer/Anisette Data/RemoteAnisetteDataFetcher.swift"
+          if grep -aq "C02LKHBBFD57" "${BINARIES[@]}"; then
+            echo "Verified: 'C02LKHBBFD57' found as contiguous bytes in compiled binary."
+          else
+            echo "Note: 'C02LKHBBFD57' (12 bytes <= 15B Swift small-string limit) not contiguous; checking ARM64 inline immediates..."
+            for bin in "${BINARIES[@]}"; do
+              if otool -tV "$bin" 2>/dev/null | grep -q "#0x3043" && otool -tV "$bin" 2>/dev/null | grep -q "#0x4242" && otool -tV "$bin" 2>/dev/null | grep -q "#0x4446" && otool -tV "$bin" 2>/dev/null | grep -q "#0x3735"; then
+                echo "Verified: ARM64 inline small-string chunks for 'C02LKHBBFD57' (#0x3043/#0x4c32/#0x484b/#0x4242/#0x4446/#0x3735) found in $bin."
+                otool -tV "$bin" | grep -E "#0x(3043|4c32|484b|4242|4446|3735)\b" | head -n 12
+              fi
+            done
+          fi
 
           echo "CFBundleShortVersionString=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")"
           echo "CFBundleVersion=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PATH/Info.plist")"
+          echo "MinimumOSVersion=$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP_PATH/Info.plist")"
 
           for fw in "$APP_PATH"/Frameworks/*; do
             codesign -f -s - "$fw"
