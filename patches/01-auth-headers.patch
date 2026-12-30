@@ -1,0 +1,53 @@
+diff --git a/AltSign/AppleAPI+Authentication.cpp b/AltSign/AppleAPI+Authentication.cpp
+--- a/AltSign/AppleAPI+Authentication.cpp
++++ b/AltSign/AppleAPI+Authentication.cpp
+@@ -246,6 +246,7 @@
+ 
+ 	std::map<std::string, plist_t> clientDictionary = {
+ 		{ "bootstrap", plist_new_bool(true) },
++		{ "capp", plist_new_string("Xcode") },
+ 		{ "icscrec", plist_new_bool(true) },
+ 		{ "loc", plist_new_string(anisetteData->locale().c_str()) },
+ 		{ "pbe", plist_new_bool(false) },
+@@ -384,6 +385,7 @@
+ 
+ 		std::map<std::string, plist_t> clientDictionary = {
+ 		{ "bootstrap", plist_new_bool(true) },
++		{ "capp", plist_new_string("Xcode") },
+ 		{ "icscrec", plist_new_bool(true) },
+ 		{ "loc", plist_new_string(anisetteData->locale().c_str()) },
+ 		{ "pbe", plist_new_bool(false) },
+@@ -637,6 +639,7 @@
+ 
+ 					std::map<std::string, plist_t> clientDictionary = {
+ 					{ "bootstrap", plist_new_bool(true) },
++					{ "capp", plist_new_string("Xcode") },
+ 					{ "icscrec", plist_new_bool(true) },
+ 					{ "loc", plist_new_string(anisetteData->locale().c_str()) },
+ 					{ "pbe", plist_new_bool(false) },
+@@ -1016,7 +1019,12 @@
+ 		{L"Content-Type", L"text/x-xml-plist"},
+ 		{L"X-Mme-Client-Info", WideStringFromString(anisetteData->deviceDescription())},
+ 		{L"Accept", L"*/*"},
+-		{L"User-Agent", L"akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0"}
++		{L"User-Agent", L"akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0"},
++		{L"X-Xcode-Version", L"27.0 (27A5218g)"},
++		{L"X-Apple-App-Info", L"com.apple.gs.xcode.auth"},
++		{L"X-Apple-Client-App-Name", L"Xcode"},
++		{L"X-Apple-I-Client-Bundle-Id", L"com.apple.dt.Xcode"},
++		{L"X-Apple-I-SRL-NO", WideStringFromString(anisetteData->deviceSerialNumber())}
+ 	};
+ 
+ 	uri_builder builder(U("/grandslam/GsService2"));
+@@ -1188,7 +1196,10 @@
+ 		{L"Content-Type", L"application/x-plist"},
+ 		{L"User-Agent", L"Xcode"},
+ 		{L"X-Apple-App-Info", L"com.apple.gs.xcode.auth"},
+-		{L"X-Xcode-Version", L"11.2 (11B41)"},
++		{L"X-Apple-Client-App-Name", L"Xcode"},
++		{L"X-Apple-I-Client-Bundle-Id", L"com.apple.dt.Xcode"},
++		{L"X-Apple-I-SRL-NO", WideStringFromString(anisetteData->deviceSerialNumber())},
++		{L"X-Xcode-Version", L"27.0 (27A5218g)"},
+ 
+ 		{L"X-Apple-Identity-Token", encodedIdentityToken},
+ 		{L"X-Apple-I-MD-M", WideStringFromString(anisetteData->machineID()) },
