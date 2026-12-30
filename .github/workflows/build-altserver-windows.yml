@@ -57,61 +57,55 @@ jobs:
           Clone-Pinned 'https://github.com/libimobiledevice-win32/libusbmuxd.git' "$depsRoot\libusbmuxd" $env:LIBUSBMUXD_SHA
           Clone-Pinned 'https://github.com/libimobiledevice-win32/libimobiledevice.git' "$depsRoot\libimobiledevice" $env:LIBIMOBILEDEVICE_SHA
 
-      - name: Apply auth patch (matching AltSign 6611d8f7 serial) + AnisetteDataManager C4715 fix & verify git diff
+      - name: Apply static patches from patches/ & recolor tray icon to high-contrast teal
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
+          $patchFiles = @(
+            'patches\01-auth-headers.patch',
+            'patches\02-remote-anisette-v3.patch',
+            'patches\03-test-anisette-cli.patch',
+            'patches\04-tray-icon-tooltip.patch'
+          )
+          foreach ($pf in $patchFiles) {
+            $hash = (Get-FileHash $pf -Algorithm SHA256).Hash.ToLower()
+            Write-Host "Applying $pf (sha256=$hash)"
+            git -C AltServer-Windows apply --check --ignore-whitespace "..\$pf"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git -C AltServer-Windows apply --ignore-whitespace "..\$pf"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          Write-Host "=== git diff --stat ==="
+          git -C AltServer-Windows diff --stat
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Recolor pure-white MenuBarIcon.ico (RGB>=200) -> AltStore teal #0E8A87 (BGRA 0x87,0x8A,0x0E) preserving alpha & AND masks
           @'
+          import hashlib, struct
           from pathlib import Path
 
-          target = Path(r'AltServer-Windows\AltSign\AppleAPI+Authentication.cpp')
-          lines = target.read_bytes().decode('utf-8').splitlines(keepends=True)
-          new_lines = []
-          capp_count = srl_send = srl_2fa = xcode_ver = 0
-          for line in lines:
-              nl = '\r\n' if line.endswith('\r\n') else ('\n' if line.endswith('\n') else '')
-              if '{ "bootstrap", plist_new_bool(true) },' in line:
-                  new_lines.append(line)
-                  indent = line[:len(line) - len(line.lstrip())]
-                  new_lines.append(f'{indent}{{ "capp", plist_new_string("Xcode") }},{nl}')
-                  capp_count += 1
-              elif '{L"User-Agent", L"akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0"}' in line:
-                  indent = line[:len(line) - len(line.lstrip())]
-                  new_lines.append(f'{indent}{{L"User-Agent", L"akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0"}},{nl}')
-                  new_lines.append(f'{indent}{{L"X-Xcode-Version", L"27.0 (27A5218g)"}},{nl}')
-                  new_lines.append(f'{indent}{{L"X-Apple-App-Info", L"com.apple.gs.xcode.auth"}},{nl}')
-                  new_lines.append(f'{indent}{{L"X-Apple-Client-App-Name", L"Xcode"}},{nl}')
-                  new_lines.append(f'{indent}{{L"X-Apple-I-Client-Bundle-Id", L"com.apple.dt.Xcode"}},{nl}')
-                  new_lines.append(f'{indent}{{L"X-Apple-I-SRL-NO", WideStringFromString(anisetteData->deviceSerialNumber())}}{nl}')
-                  srl_send += 1
-              elif '{L"X-Apple-App-Info", L"com.apple.gs.xcode.auth"},' in line:
-                  new_lines.append(line)
-                  indent = line[:len(line) - len(line.lstrip())]
-                  new_lines.append(f'{indent}{{L"X-Apple-Client-App-Name", L"Xcode"}},{nl}')
-                  new_lines.append(f'{indent}{{L"X-Apple-I-Client-Bundle-Id", L"com.apple.dt.Xcode"}},{nl}')
-                  new_lines.append(f'{indent}{{L"X-Apple-I-SRL-NO", WideStringFromString(anisetteData->deviceSerialNumber())}},{nl}')
-                  srl_2fa += 1
-              elif '{L"X-Xcode-Version", L"11.2 (11B41)"},' in line:
-                  indent = line[:len(line) - len(line.lstrip())]
-                  new_lines.append(f'{indent}{{L"X-Xcode-Version", L"27.0 (27A5218g)"}},{nl}')
-                  xcode_ver += 1
-              else:
-                  new_lines.append(line)
-
-          assert (capp_count, srl_send, srl_2fa, xcode_ver) == (3, 1, 1, 1), (capp_count, srl_send, srl_2fa, xcode_ver)
-          target.write_bytes(''.join(new_lines).encode('utf-8'))
-
-          # Fix C4715 UB: LoadiCloudDependencies() falls off closing brace without return true when SPOOF_MAC is off
-          anisette = Path(r'AltServer-Windows\AltServer\AnisetteDataManager.cpp')
-          raw = anisette.read_bytes().decode('utf-8')
-          nl = '\r\n' if '\r\n' in raw else '\n'
-          old = f'\t#endif{nl}}}{nl}{nl}bool AnisetteDataManager::LoadDependencies()'
-          new = f'\t#endif{nl}{nl}\treturn true;{nl}}}{nl}{nl}bool AnisetteDataManager::LoadDependencies()'
-          assert raw.count(old) == 1, f'Expected 1 match in AnisetteDataManager.cpp, found {raw.count(old)}'
-          anisette.write_bytes(raw.replace(old, new, 1).encode('utf-8'))
+          ico_path = Path(r'AltServer-Windows\AltServer\MenuBarIcon.ico')
+          raw = bytearray(ico_path.read_bytes())
+          reserved, typ, cnt = struct.unpack_from('<HHH', raw, 0)
+          assert typ == 1 and cnt >= 1, (typ, cnt)
+          recolored = 0
+          for i in range(cnt):
+              w, h, cols, res, planes, bpp, sz, off = struct.unpack_from('<BBBBHHII', raw, 6 + i * 16)
+              bi_size, bi_w, bi_h, bi_pl, bi_bpp = struct.unpack_from('<IiiHH', raw, off)
+              if bi_bpp == 32:
+                  num_px = (w or 256) * (h or 256)
+                  pix_off = off + bi_size
+                  for p in range(num_px):
+                      o = pix_off + p * 4
+                      b, g, r, a = raw[o], raw[o+1], raw[o+2], raw[o+3]
+                      if a > 0 and r >= 180 and g >= 180 and b >= 180:
+                          raw[o], raw[o+1], raw[o+2] = 0x87, 0x8A, 0x0E  # #0E8A87 teal
+                          recolored += 1
+          assert recolored > 0, 'No white icon pixels recolored!'
+          ico_path.write_bytes(raw)
+          print(f'Recolored {recolored} pixels in MenuBarIcon.ico to #0E8A87 (sha256={hashlib.sha256(raw).hexdigest()})')
           '@ | python -
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git -C AltServer-Windows diff -- AltSign/AppleAPI+Authentication.cpp AltServer/AnisetteDataManager.cpp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Cache vcpkg x86 packages
@@ -305,5 +299,5 @@ jobs:
           Write-Host "ZIP_NAME=$zipName"
           Write-Host "SHA256 $zipName`: $hash"
           $tag = "windows-build-${{ github.run_id }}"
-          gh release create $tag $zipName -R "${{ github.repository }}" --title "Patched AltServer-Windows (run ${{ github.run_id }})" --notes "Pinned CI build run ${{ github.run_id }} (AltServer-Windows=$env:ALTSERVER_WINDOWS_SHA, AltSign 6611d8f7-equivalent dynamic deviceSerialNumber header, C4715 fix)."
+          gh release create $tag $zipName -R "${{ github.repository }}" --title "Patched AltServer-Windows v3 (run ${{ github.run_id }})" --notes "Pinned Remote Anisette v3 CI build run ${{ github.run_id }} (AltServer-Windows=$env:ALTSERVER_WINDOWS_SHA, patches 01..04, teal tray icon + tooltip, --test-anisette CLI)."
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
