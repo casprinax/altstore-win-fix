@@ -1,0 +1,1561 @@
+diff --git a/AltServer/AnisetteDataManager.cpp b/AltServer/AnisetteDataManager.cpp
+--- a/AltServer/AnisetteDataManager.cpp
++++ b/AltServer/AnisetteDataManager.cpp
+@@ -1,125 +1,962 @@
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++
+ #include "AnisetteDataManager.h"
++
+ #include <WinSock2.h>
++#include <Windows.h>
++#include <winhttp.h>
++#include <bcrypt.h>
++#include <wincrypt.h>
++#include <plist/plist.h>
++#include <cpprest/json.h>
++
++#include <algorithm>
++#include <cctype>
++#include <cstdint>
++#include <cstdio>
++#include <ctime>
++#include <filesystem>
++#include <fstream>
++#include <iomanip>
++#include <iterator>
++#include <mutex>
++#include <random>
+ #include <sstream>
+-#include <Psapi.h>
+-#include <filesystem>
+-#include <ShlObj_core.h>
++#include <stdexcept>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "AnisetteData.h"
++#include "AltServerApp.h"
+ #include "Error.hpp"
+ #include "ServerError.hpp"
+ 
+-#include <set>
+-
+-#include "AnisetteData.h"
+-#include "AltServerApp.h"
+-
+-//#define SPOOF_MAC 1
+-
+-#define id void*
+-#define SEL void*
+-
+-typedef id(__cdecl* GETCLASSFUNC)(const char *name);
+-typedef id(__cdecl* REGISTERSELFUNC)(const char *name);
+-typedef id(__cdecl* SENDMSGFUNC)(id self, void *_cmd);
+-typedef id(__cdecl* SENDMSGFUNC_OBJ)(id self, void* _cmd, id parameter1);
+-typedef id(__cdecl* SENDMSGFUNC_INT)(id self, void* _cmd, int parameter1);
+-typedef id*(__cdecl* COPYMETHODLISTFUNC)(id cls, unsigned int* outCount);
+-typedef id(__cdecl* GETMETHODNAMEFUNC)(id method);
+-typedef const char*(__cdecl* GETSELNAMEFUNC)(SEL sel);
+-typedef id(__cdecl* GETOBJCCLASSFUNC)(id obj);
+-
+-typedef id(__cdecl* GETOBJECTFUNC)();
+-
+-typedef id(__cdecl* CLIENTINFOFUNC)(id obj);
+-typedef id(__cdecl* COPYANISETTEDATAFUNC)(void *, int, void *);
+-
+-#define odslog(msg) { std::stringstream ss; ss << msg << std::endl; OutputDebugStringA(ss.str().c_str()); }
++#pragma comment(lib, "winhttp.lib")
++#pragma comment(lib, "bcrypt.lib")
++#pragma comment(lib, "crypt32.lib")
+ 
+ extern std::string StringFromWideString(std::wstring wideString);
++extern std::wstring WideStringFromString(std::string string);
+ 
+ namespace fs = std::filesystem;
+ 
+-GETCLASSFUNC objc_getClass;
+-REGISTERSELFUNC sel_registerName;
+-SENDMSGFUNC objc_msgSend;
+-COPYMETHODLISTFUNC class_copyMethodList;
+-GETMETHODNAMEFUNC method_getName;
+-GETSELNAMEFUNC sel_getName;
+-GETOBJCCLASSFUNC object_getClass;
+-
+-GETOBJECTFUNC GetDeviceID;
+-GETOBJECTFUNC GetLocalUserID;
+-CLIENTINFOFUNC GetClientInfo;
+-COPYANISETTEDATAFUNC CopyAnisetteData;
+-
+-class ObjcObject
++namespace
+ {
+-public:
+-	id isa;
+-
+-	std::string description() const
+-	{
+-		id descriptionSEL = sel_registerName("description");
+-		id descriptionNSString = objc_msgSend((void*)this, descriptionSEL);
+-
+-		id cDescriptionSEL = sel_registerName("UTF8String");
+-		const char* cDescription = ((const char* (*)(id, SEL))objc_msgSend)(descriptionNSString, cDescriptionSEL);
+-
+-		std::string description(cDescription);
+-		return description;
+-	}
+-};
+-
+-
+-id __cdecl ALTClientInfoReplacementFunction(void*)
+-{
+-	ObjcObject* NSString = (ObjcObject*)objc_getClass("NSString");
+-	id stringInit = sel_registerName("stringWithUTF8String:");
+-
+-	ObjcObject* clientInfo = (ObjcObject*)((id(*)(id, SEL, const char*))objc_msgSend)(NSString, stringInit, "<MacBookPro15,1> <macOS;13.2;22D49> <com.apple.AuthKit/1 (com.apple.dt.Xcode/3594.4.19)>");
+-
+-	odslog("Swizzled Client Info: " << clientInfo->description());
+-
+-	return clientInfo;
+-}
+-
+-id __cdecl ALTDeviceIDReplacementFunction()
+-{
+-	ObjcObject* NSString = (ObjcObject*)objc_getClass("NSString");
+-	id stringInit = sel_registerName("stringWithUTF8String:");
+-
+-	auto deviceIDString = AltServerApp::instance()->serverID();
+-
+-	ObjcObject* deviceID = (ObjcObject*)((id(*)(id, SEL, const char*))objc_msgSend)(NSString, stringInit, deviceIDString.c_str());
+-
+-	odslog("Swizzled Device ID: " << deviceID->description());
+-
+-	return deviceID;
+-}
+-
+-void convert_filetime(struct timeval* out_tv, const FILETIME* filetime)
+-{
+-	// Microseconds between 1601-01-01 00:00:00 UTC and 1970-01-01 00:00:00 UTC
+-	static const uint64_t EPOCH_DIFFERENCE_MICROS = 11644473600000000ull;
+-
+-	// First convert 100-ns intervals to microseconds, then adjust for the
+-	// epoch difference
+-	uint64_t total_us = (((uint64_t)filetime->dwHighDateTime << 32) | (uint64_t)filetime->dwLowDateTime) / 10;
+-	total_us -= EPOCH_DIFFERENCE_MICROS;
+-
+-	// Convert to (seconds, microseconds)
+-	out_tv->tv_sec = (time_t)(total_us / 1000000);
+-	out_tv->tv_usec = (long)(total_us % 1000000);
++	constexpr const char* kAnisetteServersUrl = "https://cdn.altstore.io/file/altstore/altstore/remote-altservers.json";
++	constexpr const char* kAppleGSALookupUrl = "https://gsa.apple.com/grandslam/GsService2/lookup";
++
++	// Matches altstoreio/AltStore classic commit bc46c15220672b0ea437326ce7f6b63b9fbe162c (RemoteAnisetteDataFetcher.swift).
++	constexpr const char* kDeviceDescription = "<Mac16,6> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
++	constexpr const char* kUserAgent = "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0";
++	constexpr const char* kSerialNumber = "C02LKHBBFD57";
++	constexpr const char* kXcodeVersion = "27.0 (27A5218g)";
++	constexpr const char* kLocale = "en_US";
++	constexpr const char* kTimeZone = "UTC";
++	constexpr size_t kMaxHttpBytes = 2 * 1024 * 1024;
++	constexpr size_t kMaxWsMessageBytes = 1 * 1024 * 1024;
++
++	std::mutex g_anisetteMutex;
++	std::mutex g_logMutex;
++
++	fs::path GetExeDir()
++	{
++		wchar_t buf[MAX_PATH] = {};
++		DWORD len = GetModuleFileNameW(NULL, buf, MAX_PATH);
++		if (len == 0 || len >= MAX_PATH)
++		{
++			return fs::current_path();
++		}
++		return fs::path(buf).parent_path();
++	}
++
++	fs::path GetIdentityPath()
++	{
++		// Strictly isolated from official AltServer 1.8.4's C:\ProgramData\AltServer\AnisetteIdentity.json.
++		return GetExeDir() / L"AnisetteIdentity-Patched.json";
++	}
++
++	fs::path GetLogPath()
++	{
++		return GetExeDir() / L"altserver-anisette.log";
++	}
++
++	std::string FormatUtcIso8601(std::time_t t)
++	{
++		struct tm utcTm = {};
++		gmtime_s(&utcTm, &t);
++		char buf[32] = {};
++		std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &utcTm);
++		return std::string(buf);
++	}
++
++	void LogStage(const std::string& stage, const std::string& detail)
++	{
++		std::lock_guard<std::mutex> lock(g_logMutex);
++		try
++		{
++			std::ofstream ofs(GetLogPath(), std::ios::app | std::ios::binary);
++			if (ofs.is_open())
++			{
++				ofs << FormatUtcIso8601(std::time(nullptr)) << " [" << stage << "] " << detail << "\r\n";
++			}
++		}
++		catch (...)
++		{
++		}
++	}
++
++	std::string ToLowerAscii(std::string s)
++	{
++		std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
++			return static_cast<char>(std::tolower(c));
++		});
++		return s;
++	}
++
++	std::string StripTrailingSlash(std::string s)
++	{
++		while (!s.empty() && s.back() == '/')
++		{
++			s.pop_back();
++		}
++		return s;
++	}
++
++	bool ContainsCrlf(const std::string& s)
++	{
++		return s.find('\r') != std::string::npos || s.find('\n') != std::string::npos;
++	}
++
++	std::string Base64Encode(const std::vector<uint8_t>& bytes)
++	{
++		if (bytes.empty()) return "";
++		DWORD outLen = 0;
++		if (!CryptBinaryToStringA(bytes.data(), static_cast<DWORD>(bytes.size()), CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, NULL, &outLen))
++		{
++			throw std::runtime_error("CryptBinaryToStringA size query failed.");
++		}
++		std::string out(outLen, '\0');
++		if (!CryptBinaryToStringA(bytes.data(), static_cast<DWORD>(bytes.size()), CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, out.data(), &outLen))
++		{
++			throw std::runtime_error("CryptBinaryToStringA encode failed.");
++		}
++		while (!out.empty() && (out.back() == '\0' || out.back() == '\r' || out.back() == '\n'))
++		{
++			out.pop_back();
++		}
++		return out;
++	}
++
++	std::vector<uint8_t> Base64Decode(const std::string& b64)
++	{
++		if (b64.empty())
++		{
++			throw std::runtime_error("Empty base64 string.");
++		}
++		DWORD outLen = 0;
++		if (!CryptStringToBinaryA(b64.c_str(), static_cast<DWORD>(b64.size()), CRYPT_STRING_BASE64, NULL, &outLen, NULL, NULL))
++		{
++			throw std::runtime_error("Invalid base64 string.");
++		}
++		std::vector<uint8_t> out(outLen);
++		if (outLen > 0 && !CryptStringToBinaryA(b64.c_str(), static_cast<DWORD>(b64.size()), CRYPT_STRING_BASE64, out.data(), &outLen, NULL, NULL))
++		{
++			throw std::runtime_error("CryptStringToBinaryA decode failed.");
++		}
++		out.resize(outLen);
++		return out;
++	}
++
++	std::string Sha256HexLower(const std::vector<uint8_t>& data)
++	{
++		BCRYPT_ALG_HANDLE hAlg = NULL;
++		BCRYPT_HASH_HANDLE hHash = NULL;
++		DWORD hashObjLen = 0, cbData = 0, hashLen = 0;
++
++		if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, NULL, 0) != 0)
++		{
++			throw std::runtime_error("BCryptOpenAlgorithmProvider(SHA256) failed.");
++		}
++		struct AlgGuard { BCRYPT_ALG_HANDLE h; ~AlgGuard() { if (h) BCryptCloseAlgorithmProvider(h, 0); } } ag{ hAlg };
++
++		if (BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&hashObjLen), sizeof(DWORD), &cbData, 0) != 0 ||
++			BCryptGetProperty(hAlg, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hashLen), sizeof(DWORD), &cbData, 0) != 0)
++		{
++			throw std::runtime_error("BCryptGetProperty(SHA256) failed.");
++		}
++
++		std::vector<uint8_t> hashObj(hashObjLen);
++		std::vector<uint8_t> hash(hashLen);
++		if (BCryptCreateHash(hAlg, &hHash, hashObj.data(), hashObjLen, NULL, 0, 0) != 0)
++		{
++			throw std::runtime_error("BCryptCreateHash failed.");
++		}
++		struct HashGuard { BCRYPT_HASH_HANDLE h; ~HashGuard() { if (h) BCryptDestroyHash(h); } } hg{ hHash };
++
++		if (BCryptHashData(hHash, const_cast<PUCHAR>(data.data()), static_cast<ULONG>(data.size()), 0) != 0 ||
++			BCryptFinishHash(hHash, hash.data(), hashLen, 0) != 0)
++		{
++			throw std::runtime_error("BCryptHash failed.");
++		}
++
++		std::ostringstream oss;
++		oss << std::hex << std::setfill('0');
++		for (uint8_t b : hash)
++		{
++			oss << std::setw(2) << static_cast<int>(b);
++		}
++		return oss.str();
++	}
++
++	struct AnisetteIdentity
++	{
++		std::vector<uint8_t> bytes; // 16 bytes
++
++		std::string identifier() const { return Base64Encode(bytes); }
++		std::string localUserID() const { return Sha256HexLower(bytes); }
++		std::string deviceID() const
++		{
++			char buf[64] = {};
++			std::snprintf(buf, sizeof(buf),
++				"%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
++				bytes[0], bytes[1], bytes[2], bytes[3],
++				bytes[4], bytes[5], bytes[6], bytes[7],
++				bytes[8], bytes[9], bytes[10], bytes[11],
++				bytes[12], bytes[13], bytes[14], bytes[15]);
++			return std::string(buf);
++		}
++
++		static AnisetteIdentity make()
++		{
++			AnisetteIdentity id;
++			id.bytes.resize(16);
++			if (BCryptGenRandom(NULL, id.bytes.data(), static_cast<ULONG>(id.bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
++			{
++				throw std::runtime_error("BCryptGenRandom failed.");
++			}
++			return id;
++		}
++	};
++
++	struct CachedIdentity
++	{
++		std::string serverUrl;
++		std::vector<uint8_t> identityKey;
++		std::string adiPbB64;
++		std::string provisioningClientInfo;
++	};
++
++	bool LoadCachedIdentity(CachedIdentity& out)
++	{
++		try
++		{
++			fs::path path = GetIdentityPath();
++			if (!fs::exists(path)) return false;
++
++			std::ifstream ifs(path, std::ios::binary);
++			if (!ifs.is_open()) return false;
++			std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
++			if (content.empty()) return false;
++
++			auto json = web::json::value::parse(WideStringFromString(content));
++			if (!json.is_object()) return false;
++
++			if (!json.has_string_field(L"server_url") ||
++				!json.has_string_field(L"identity_key_b64") ||
++				!json.has_string_field(L"adi_pb_b64") ||
++				!json.has_string_field(L"provisioning_client_info"))
++			{
++				return false;
++			}
++
++			out.serverUrl = StripTrailingSlash(StringFromWideString(json.at(L"server_url").as_string()));
++			out.identityKey = Base64Decode(StringFromWideString(json.at(L"identity_key_b64").as_string()));
++			out.adiPbB64 = StringFromWideString(json.at(L"adi_pb_b64").as_string());
++			out.provisioningClientInfo = StringFromWideString(json.at(L"provisioning_client_info").as_string());
++
++			if (out.identityKey.size() != 16 || out.adiPbB64.empty() || out.serverUrl.empty())
++			{
++				return false;
++			}
++			(void)Base64Decode(out.adiPbB64);
++			return true;
++		}
++		catch (...)
++		{
++			LogStage("cache_load", "Existing patched identity unreadable; will reprovision.");
++			return false;
++		}
++	}
++
++	void SaveCachedIdentity(const CachedIdentity& cache)
++	{
++		web::json::value json = web::json::value::object();
++		json[L"server_url"] = web::json::value::string(WideStringFromString(cache.serverUrl));
++		json[L"identity_key_b64"] = web::json::value::string(WideStringFromString(Base64Encode(cache.identityKey)));
++		json[L"adi_pb_b64"] = web::json::value::string(WideStringFromString(cache.adiPbB64));
++		json[L"provisioning_client_info"] = web::json::value::string(WideStringFromString(cache.provisioningClientInfo));
++
++		std::string serialized = StringFromWideString(json.serialize());
++		fs::path path = GetIdentityPath();
++		fs::path tmpPath = path;
++		tmpPath += L".tmp";
++
++		{
++			std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
++			if (!ofs.is_open())
++			{
++				throw std::runtime_error("Failed to open temporary identity file for writing.");
++			}
++			ofs.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
++			if (!ofs.good())
++			{
++				throw std::runtime_error("Failed to write temporary identity file.");
++			}
++		}
++
++		if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
++		{
++			throw std::runtime_error("Failed to commit AnisetteIdentity-Patched.json.");
++		}
++	}
++
++	struct ScopedWinHttp
++	{
++		HINTERNET handle = NULL;
++		explicit ScopedWinHttp(HINTERNET h = NULL) : handle(h) {}
++		~ScopedWinHttp() { if (handle) WinHttpCloseHandle(handle); }
++		ScopedWinHttp(const ScopedWinHttp&) = delete;
++		ScopedWinHttp& operator=(const ScopedWinHttp&) = delete;
++		void reset(HINTERNET h = NULL)
++		{
++			if (handle) WinHttpCloseHandle(handle);
++			handle = h;
++		}
++	};
++
++	struct ParsedUrl
++	{
++		bool isSecure = false;
++		std::wstring host;
++		INTERNET_PORT port = 0;
++		std::wstring pathAndQuery;
++		bool hasUserInfo = false;
++	};
++
++	ParsedUrl CrackUrl(const std::string& url)
++	{
++		std::wstring urlW = WideStringFromString(url);
++		URL_COMPONENTS comps = {};
++		comps.dwStructSize = sizeof(comps);
++
++		std::wstring schemeBuf(32, L'\0');
++		std::wstring hostBuf(urlW.size() + 1, L'\0');
++		std::wstring userBuf(urlW.size() + 1, L'\0');
++		std::wstring passBuf(urlW.size() + 1, L'\0');
++		std::wstring pathBuf(urlW.size() + 1, L'\0');
++		std::wstring extraBuf(urlW.size() + 1, L'\0');
++
++		comps.lpszScheme = schemeBuf.data();
++		comps.dwSchemeLength = static_cast<DWORD>(schemeBuf.size());
++		comps.lpszHostName = hostBuf.data();
++		comps.dwHostNameLength = static_cast<DWORD>(hostBuf.size());
++		comps.lpszUserName = userBuf.data();
++		comps.dwUserNameLength = static_cast<DWORD>(userBuf.size());
++		comps.lpszPassword = passBuf.data();
++		comps.dwPasswordLength = static_cast<DWORD>(passBuf.size());
++		comps.lpszUrlPath = pathBuf.data();
++		comps.dwUrlPathLength = static_cast<DWORD>(pathBuf.size());
++		comps.lpszExtraInfo = extraBuf.data();
++		comps.dwExtraInfoLength = static_cast<DWORD>(extraBuf.size());
++
++		if (!WinHttpCrackUrl(urlW.c_str(), static_cast<DWORD>(urlW.size()), 0, &comps))
++		{
++			throw std::runtime_error("WinHttpCrackUrl failed (err=" + std::to_string(GetLastError()) + ").");
++		}
++
++		ParsedUrl out;
++		out.isSecure = (comps.nScheme == INTERNET_SCHEME_HTTPS);
++		out.host.assign(comps.lpszHostName, comps.dwHostNameLength);
++		out.port = comps.nPort;
++		out.hasUserInfo = (comps.dwUserNameLength > 0 || comps.dwPasswordLength > 0);
++		out.pathAndQuery.assign(comps.lpszUrlPath, comps.dwUrlPathLength);
++		if (comps.dwExtraInfoLength > 0)
++		{
++			out.pathAndQuery.append(comps.lpszExtraInfo, comps.dwExtraInfoLength);
++		}
++		if (out.pathAndQuery.empty())
++		{
++			out.pathAndQuery = L"/";
++		}
++		return out;
++	}
++
++	bool IsAppleProvisioningUrl(const std::string& url)
++	{
++		try
++		{
++			auto p = CrackUrl(url);
++			std::string host = ToLowerAscii(StringFromWideString(p.host));
++			return p.isSecure && host == "gsa.apple.com" && (p.port == 0 || p.port == 443) && !p.hasUserInfo;
++		}
++		catch (...)
++		{
++			return false;
++		}
++	}
++
++	std::string HttpRequest(
++		const std::string& stage,
++		const wchar_t* method,
++		const std::string& url,
++		const std::vector<std::pair<std::wstring, std::wstring>>& headers,
++		const std::string& body)
++	{
++		auto parsed = CrackUrl(url);
++		ScopedWinHttp hSession(WinHttpOpen(WideStringFromString(kUserAgent).c_str(),
++			WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
++		if (!hSession.handle)
++		{
++			throw std::runtime_error("WinHttpOpen failed (err=" + std::to_string(GetLastError()) + ").");
++		}
++		WinHttpSetTimeouts(hSession.handle, 15000, 15000, 30000, 30000);
++
++		ScopedWinHttp hConnect(WinHttpConnect(hSession.handle, parsed.host.c_str(), parsed.port, 0));
++		if (!hConnect.handle)
++		{
++			throw std::runtime_error("WinHttpConnect failed (err=" + std::to_string(GetLastError()) + ").");
++		}
++
++		DWORD flags = parsed.isSecure ? WINHTTP_FLAG_SECURE : 0;
++		ScopedWinHttp hRequest(WinHttpOpenRequest(hConnect.handle, method, parsed.pathAndQuery.c_str(),
++			NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
++		if (!hRequest.handle)
++		{
++			throw std::runtime_error("WinHttpOpenRequest failed (err=" + std::to_string(GetLastError()) + ").");
++		}
++
++		DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
++		WinHttpSetOption(hRequest.handle, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
++
++		std::wstring headerBlock;
++		for (const auto& kv : headers)
++		{
++			headerBlock += kv.first + L": " + kv.second + L"\r\n";
++		}
++
++		const void* bodyPtr = body.empty() ? WINHTTP_NO_REQUEST_DATA : body.data();
++		DWORD bodyLen = static_cast<DWORD>(body.size());
++		if (!WinHttpSendRequest(hRequest.handle,
++			headerBlock.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headerBlock.c_str(),
++			headerBlock.empty() ? 0 : static_cast<DWORD>(-1),
++			const_cast<void*>(bodyPtr), bodyLen, bodyLen, 0))
++		{
++			DWORD err = GetLastError();
++			LogStage(stage, "WinHttpSendRequest failed url=" + url + " err=" + std::to_string(err));
++			throw std::runtime_error(stage + ": WinHttpSendRequest failed (err=" + std::to_string(err) + ").");
++		}
++
++		if (!WinHttpReceiveResponse(hRequest.handle, NULL))
++		{
++			DWORD err = GetLastError();
++			LogStage(stage, "WinHttpReceiveResponse failed url=" + url + " err=" + std::to_string(err));
++			throw std::runtime_error(stage + ": WinHttpReceiveResponse failed (err=" + std::to_string(err) + ").");
++		}
++
++		DWORD statusCode = 0;
++		DWORD statusSize = sizeof(statusCode);
++		WinHttpQueryHeaders(hRequest.handle,
++			WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
++			WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
++
++		std::string responseBody;
++		for (;;)
++		{
++			DWORD avail = 0;
++			if (!WinHttpQueryDataAvailable(hRequest.handle, &avail))
++			{
++				throw std::runtime_error(stage + ": WinHttpQueryDataAvailable failed (err=" + std::to_string(GetLastError()) + ").");
++			}
++			if (avail == 0) break;
++			if (responseBody.size() + avail > kMaxHttpBytes)
++			{
++				throw std::runtime_error(stage + ": response exceeded size cap.");
++			}
++			size_t offset = responseBody.size();
++			responseBody.resize(offset + avail);
++			DWORD read = 0;
++			if (!WinHttpReadData(hRequest.handle, responseBody.data() + offset, avail, &read))
++			{
++				throw std::runtime_error(stage + ": WinHttpReadData failed (err=" + std::to_string(GetLastError()) + ").");
++			}
++			responseBody.resize(offset + read);
++		}
++
++		LogStage(stage, "url=" + url + " HTTP=" + std::to_string(statusCode) + " bytes=" + std::to_string(responseBody.size()));
++		if (statusCode != 200)
++		{
++			throw std::runtime_error(stage + ": HTTP " + std::to_string(statusCode) + " from " + url);
++		}
++		return responseBody;
++	}
++
++	std::vector<std::pair<std::wstring, std::wstring>> MakeAppleHeaders(const AnisetteIdentity& identity)
++	{
++		return {
++			{ L"User-Agent", WideStringFromString(kUserAgent) },
++			{ L"Content-Type", L"text/x-xml-plist" },
++			{ L"Accept", L"text/x-xml-plist" },
++			{ L"X-Xcode-Version", WideStringFromString(kXcodeVersion) },
++			{ L"X-Apple-App-Info", L"com.apple.gs.xcode.auth" },
++			{ L"X-Apple-Client-App-Name", L"Xcode" },
++			{ L"X-Apple-I-Client-Bundle-Id", L"com.apple.dt.Xcode" },
++			{ L"X-Apple-I-SRL-NO", WideStringFromString(kSerialNumber) },
++			{ L"Connection", L"close" },
++			{ L"X-Mme-Client-Info", WideStringFromString(kDeviceDescription) },
++			{ L"X-Apple-I-MD-LU", WideStringFromString(identity.localUserID()) },
++			{ L"X-Mme-Device-Id", WideStringFromString(identity.deviceID()) },
++			{ L"X-Apple-Locale", WideStringFromString(kLocale) },
++			{ L"X-Apple-I-TimeZone", WideStringFromString(kTimeZone) },
++			{ L"X-Apple-I-Client-Time", WideStringFromString(FormatUtcIso8601(std::time(nullptr))) },
++		};
++	}
++
++	std::string PlistGetString(plist_t dict, const char* key)
++	{
++		if (!dict || plist_get_node_type(dict) != PLIST_DICT)
++		{
++			throw std::runtime_error(std::string("Expected plist dict when reading key ") + key);
++		}
++		plist_t node = plist_dict_get_item(dict, key);
++		if (!node || plist_get_node_type(node) != PLIST_STRING)
++		{
++			throw std::runtime_error(std::string("Missing string key in plist: ") + key);
++		}
++		char* val = nullptr;
++		plist_get_string_val(node, &val);
++		if (!val)
++		{
++			throw std::runtime_error(std::string("Empty string value for plist key: ") + key);
++		}
++		std::string result(val);
++		free(val);
++		return result;
++	}
++
++	std::string BuildProvisioningBodyXml(const char* cpimOrNull)
++	{
++		plist_t root = plist_new_dict();
++		plist_t header = plist_new_dict();
++		plist_t request = plist_new_dict();
++		if (cpimOrNull != nullptr)
++		{
++			plist_dict_set_item(request, "cpim", plist_new_string(cpimOrNull));
++		}
++		plist_dict_set_item(root, "Header", header);
++		plist_dict_set_item(root, "Request", request);
++
++		char* xml = nullptr;
++		uint32_t xmlLen = 0;
++		plist_to_xml(root, &xml, &xmlLen);
++		std::string out = (xml && xmlLen > 0) ? std::string(xml, xmlLen) : "";
++		if (xml) plist_to_xml_free(xml);
++		plist_free(root);
++		if (out.empty())
++		{
++			throw std::runtime_error("plist_to_xml produced empty provisioning request.");
++		}
++		return out;
++	}
++
++	std::string FetchClientInfo(const std::string& serverUrl)
++	{
++		std::string body = HttpRequest("client_info", L"GET", serverUrl + "/v3/client_info", {}, "");
++		auto json = web::json::value::parse(WideStringFromString(body));
++		if (!json.is_object() || !json.has_string_field(L"client_info") || !json.has_string_field(L"user_agent"))
++		{
++			throw std::runtime_error("Invalid client_info JSON from " + serverUrl);
++		}
++		std::string ci = StringFromWideString(json.at(L"client_info").as_string());
++		std::string ua = StringFromWideString(json.at(L"user_agent").as_string());
++		if (ci.empty() || ua.empty() || ContainsCrlf(ci) || ContainsCrlf(ua))
++		{
++			throw std::runtime_error("Malformed client_info/user_agent from " + serverUrl);
++		}
++		return ci;
++	}
++
++	std::vector<std::string> FetchServers()
++	{
++		std::string body = HttpRequest("fetch_servers", L"GET", kAnisetteServersUrl, {}, "");
++		auto json = web::json::value::parse(WideStringFromString(body));
++		if (!json.is_object() || !json.has_array_field(L"servers"))
++		{
++			throw std::runtime_error("remote-altservers.json missing servers array.");
++		}
++		std::vector<std::string> urls;
++		for (const auto& entry : json.at(L"servers").as_array())
++		{
++			if (entry.is_object() && entry.has_string_field(L"url"))
++			{
++				std::string u = StripTrailingSlash(StringFromWideString(entry.at(L"url").as_string()));
++				if (u.rfind("https://", 0) == 0)
++				{
++					urls.push_back(u);
++				}
++			}
++		}
++		if (urls.empty())
++		{
++			throw std::runtime_error("remote-altservers.json contained zero HTTPS servers.");
++		}
++		std::mt19937 rng(std::random_device{}());
++		std::shuffle(urls.begin(), urls.end(), rng);
++		return urls;
++	}
++
++	void WsSendJson(HINTERNET hWs, const web::json::value& obj)
++	{
++		std::string payload = StringFromWideString(obj.serialize());
++		DWORD err = WinHttpWebSocketSend(hWs, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
++			payload.data(), static_cast<DWORD>(payload.size()));
++		if (err != ERROR_SUCCESS)
++		{
++			throw std::runtime_error("WinHttpWebSocketSend failed (err=" + std::to_string(err) + ").");
++		}
++	}
++
++	std::string WsReceiveUtf8(HINTERNET hWs)
++	{
++		std::string msg;
++		char chunk[8192];
++		for (;;)
++		{
++			DWORD bytesRead = 0;
++			WINHTTP_WEB_SOCKET_BUFFER_TYPE bufType = WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE;
++			DWORD err = WinHttpWebSocketReceive(hWs, chunk, sizeof(chunk), &bytesRead, &bufType);
++			if (err != ERROR_SUCCESS)
++			{
++				throw std::runtime_error("WinHttpWebSocketReceive failed (err=" + std::to_string(err) + ").");
++			}
++			if (bufType == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE)
++			{
++				throw std::runtime_error("Provisioning WebSocket closed unexpectedly.");
++			}
++			if (bufType != WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE &&
++				bufType != WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE)
++			{
++				throw std::runtime_error("Unexpected binary provisioning WebSocket message.");
++			}
++			if (msg.size() + bytesRead > kMaxWsMessageBytes)
++			{
++				throw std::runtime_error("Provisioning WebSocket message exceeded size cap.");
++			}
++			msg.append(chunk, bytesRead);
++			if (bufType == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE)
++			{
++				return msg;
++			}
++		}
++	}
++
++	std::string ProvisionAgainstServer(const std::string& serverUrl, const AnisetteIdentity& identity)
++	{
++		// 1. Lookup Apple's start/end provisioning URLs.
++		std::string lookupXml = HttpRequest("lookup", L"GET", kAppleGSALookupUrl, MakeAppleHeaders(identity), "");
++		plist_t lookupRoot = nullptr;
++		plist_from_xml(lookupXml.data(), static_cast<uint32_t>(lookupXml.size()), &lookupRoot);
++		if (!lookupRoot)
++		{
++			throw std::runtime_error("Failed to parse Apple GSA lookup plist.");
++		}
++		struct PlistGuard { plist_t p; ~PlistGuard() { if (p) plist_free(p); } } lg{ lookupRoot };
++
++		plist_t urlsDict = plist_dict_get_item(lookupRoot, "urls");
++		std::string startUrl = PlistGetString(urlsDict, "midStartProvisioning");
++		std::string endUrl = PlistGetString(urlsDict, "midFinishProvisioning");
++		if (!IsAppleProvisioningUrl(startUrl) || !IsAppleProvisioningUrl(endUrl))
++		{
++			throw std::runtime_error("Apple GSA lookup returned invalid provisioning URLs.");
++		}
++
++		// 2. Open native WinHTTP WebSocket to <serverUrl>/v3/provisioning_session.
++		auto parsed = CrackUrl(serverUrl + "/v3/provisioning_session");
++		if (!parsed.isSecure)
++		{
++			throw std::runtime_error("Refusing non-TLS WebSocket provisioning URL.");
++		}
++
++		ScopedWinHttp hSession(WinHttpOpen(WideStringFromString(kUserAgent).c_str(),
++			WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
++		if (!hSession.handle)
++		{
++			throw std::runtime_error("ws_open: WinHttpOpen failed (err=" + std::to_string(GetLastError()) + ").");
++		}
++		WinHttpSetTimeouts(hSession.handle, 15000, 15000, 30000, 30000);
++
++		ScopedWinHttp hConnect(WinHttpConnect(hSession.handle, parsed.host.c_str(), parsed.port, 0));
++		if (!hConnect.handle)
++		{
++			throw std::runtime_error("ws_connect: WinHttpConnect failed (err=" + std::to_string(GetLastError()) + ").");
++		}
++
++		ScopedWinHttp hReq(WinHttpOpenRequest(hConnect.handle, L"GET", parsed.pathAndQuery.c_str(),
++			NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
++		if (!hReq.handle)
++		{
++			throw std::runtime_error("ws_req: WinHttpOpenRequest failed (err=" + std::to_string(GetLastError()) + ").");
++		}
++
++		DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
++		WinHttpSetOption(hReq.handle, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
++
++		if (!WinHttpSetOption(hReq.handle, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0))
++		{
++			throw std::runtime_error("ws_upgrade: WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET failed (err=" + std::to_string(GetLastError()) + ").");
++		}
++		if (!WinHttpSendRequest(hReq.handle, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0))
++		{
++			throw std::runtime_error("ws_upgrade: WinHttpSendRequest failed (err=" + std::to_string(GetLastError()) + ").");
++		}
++		if (!WinHttpReceiveResponse(hReq.handle, NULL))
++		{
++			throw std::runtime_error("ws_upgrade: WinHttpReceiveResponse failed (err=" + std::to_string(GetLastError()) + ").");
++		}
++
++		DWORD statusCode = 0, statusSize = sizeof(statusCode);
++		WinHttpQueryHeaders(hReq.handle, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
++			WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
++		LogStage("ws_upgrade", "server=" + serverUrl + " HTTP=" + std::to_string(statusCode));
++
++		ScopedWinHttp hWs(WinHttpWebSocketCompleteUpgrade(hReq.handle, 0));
++		if (!hWs.handle)
++		{
++			DWORD err = GetLastError();
++			LogStage("ws_upgrade", "WinHttpWebSocketCompleteUpgrade failed HTTP=" + std::to_string(statusCode) + " err=" + std::to_string(err));
++			throw std::runtime_error("ws_upgrade: complete failed (HTTP=" + std::to_string(statusCode) + ", err=" + std::to_string(err) + ").");
++		}
++		hReq.reset(NULL);
++
++		// 3. Drive provisioning state machine.
++		for (int step = 0; step < 16; ++step)
++		{
++			std::string rawMsg = WsReceiveUtf8(hWs.handle);
++			auto json = web::json::value::parse(WideStringFromString(rawMsg));
++			if (!json.is_object() || !json.has_string_field(L"result"))
++			{
++				throw std::runtime_error("ws_recv: missing result field.");
++			}
++			std::string result = StringFromWideString(json.at(L"result").as_string());
++			LogStage("ws_recv", "server=" + serverUrl + " result=" + result);
++
++			if (result == "GiveIdentifier")
++			{
++				web::json::value reply = web::json::value::object();
++				reply[L"identifier"] = web::json::value::string(WideStringFromString(identity.identifier()));
++				WsSendJson(hWs.handle, reply);
++			}
++			else if (result == "GiveStartProvisioningData")
++			{
++				std::string reqXml = BuildProvisioningBodyXml(nullptr);
++				std::string respXml = HttpRequest("start_provision", L"POST", startUrl, MakeAppleHeaders(identity), reqXml);
++				plist_t startRoot = nullptr;
++				plist_from_xml(respXml.data(), static_cast<uint32_t>(respXml.size()), &startRoot);
++				if (!startRoot) throw std::runtime_error("start_provision: invalid XML plist.");
++				struct StartGuard { plist_t p; ~StartGuard() { if (p) plist_free(p); } } sg{ startRoot };
++
++				plist_t inner = plist_dict_get_item(startRoot, "Response");
++				std::string spim = PlistGetString(inner, "spim");
++
++				web::json::value reply = web::json::value::object();
++				reply[L"spim"] = web::json::value::string(WideStringFromString(spim));
++				WsSendJson(hWs.handle, reply);
++			}
++			else if (result == "GiveEndProvisioningData")
++			{
++				if (!json.has_string_field(L"cpim"))
++				{
++					throw std::runtime_error("GiveEndProvisioningData missing cpim.");
++				}
++				std::string cpim = StringFromWideString(json.at(L"cpim").as_string());
++				std::string reqXml = BuildProvisioningBodyXml(cpim.c_str());
++				std::string respXml = HttpRequest("end_provision", L"POST", endUrl, MakeAppleHeaders(identity), reqXml);
++				plist_t endRoot = nullptr;
++				plist_from_xml(respXml.data(), static_cast<uint32_t>(respXml.size()), &endRoot);
++				if (!endRoot) throw std::runtime_error("end_provision: invalid XML plist.");
++				struct EndGuard { plist_t p; ~EndGuard() { if (p) plist_free(p); } } eg{ endRoot };
++
++				plist_t inner = plist_dict_get_item(endRoot, "Response");
++				std::string ptm = PlistGetString(inner, "ptm");
++				std::string tk = PlistGetString(inner, "tk");
++
++				web::json::value reply = web::json::value::object();
++				reply[L"ptm"] = web::json::value::string(WideStringFromString(ptm));
++				reply[L"tk"] = web::json::value::string(WideStringFromString(tk));
++				WsSendJson(hWs.handle, reply);
++			}
++			else if (result == "ProvisioningSuccess")
++			{
++				if (!json.has_string_field(L"adi_pb"))
++				{
++					throw std::runtime_error("ProvisioningSuccess missing adi_pb.");
++				}
++				std::string adiPb = StringFromWideString(json.at(L"adi_pb").as_string());
++				(void)Base64Decode(adiPb);
++				WinHttpWebSocketClose(hWs.handle, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, NULL, 0);
++				LogStage("provision_done", "server=" + serverUrl + " adi_pb_b64_len=" + std::to_string(adiPb.size()));
++				return adiPb;
++			}
++			else
++			{
++				WinHttpWebSocketClose(hWs.handle, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, NULL, 0);
++				throw std::runtime_error("Unexpected provisioning result: " + result);
++			}
++		}
++
++		throw std::runtime_error("Provisioning exceeded maximum step count.");
++	}
++
++	struct HeadersResult
++	{
++		bool rejected = false;
++		std::string rejectMessage;
++		std::string machineID;
++		std::string oneTimePassword;
++		unsigned long long routingInfo = 0;
++	};
++
++	HeadersResult FetchHeaders(const std::string& serverUrl, const AnisetteIdentity& identity, const std::string& adiPbB64)
++	{
++		web::json::value bodyJson = web::json::value::object();
++		bodyJson[L"identifier"] = web::json::value::string(WideStringFromString(identity.identifier()));
++		bodyJson[L"adi_pb"] = web::json::value::string(WideStringFromString(adiPbB64));
++		std::string body = StringFromWideString(bodyJson.serialize());
++
++		std::vector<std::pair<std::wstring, std::wstring>> headers = {
++			{ L"Content-Type", L"application/json" }
++		};
++		std::string respBody = HttpRequest("get_headers", L"POST", serverUrl + "/v3/get_headers", headers, body);
++		auto json = web::json::value::parse(WideStringFromString(respBody));
++		if (!json.is_object())
++		{
++			throw std::runtime_error("get_headers returned non-object JSON.");
++		}
++
++		HeadersResult out;
++		if (json.has_string_field(L"result"))
++		{
++			std::string res = StringFromWideString(json.at(L"result").as_string());
++			if (res == "GetHeadersError")
++			{
++				out.rejected = true;
++				if (json.has_string_field(L"message"))
++				{
++					out.rejectMessage = StringFromWideString(json.at(L"message").as_string());
++				}
++				LogStage("get_headers", "server=" + serverUrl + " GetHeadersError");
++				return out;
++			}
++		}
++
++		if (!json.has_string_field(L"X-Apple-I-MD-M") || !json.has_string_field(L"X-Apple-I-MD") || !json.has_field(L"X-Apple-I-MD-RINFO"))
++		{
++			throw std::runtime_error("get_headers response missing required X-Apple-I-MD* fields.");
++		}
++
++		out.machineID = StringFromWideString(json.at(L"X-Apple-I-MD-M").as_string());
++		out.oneTimePassword = StringFromWideString(json.at(L"X-Apple-I-MD").as_string());
++		const auto& rinfoVal = json.at(L"X-Apple-I-MD-RINFO");
++		if (rinfoVal.is_string())
++		{
++			out.routingInfo = std::stoull(StringFromWideString(rinfoVal.as_string()));
++		}
++		else if (rinfoVal.is_integer())
++		{
++			out.routingInfo = rinfoVal.as_number().to_uint64();
++		}
++		else
++		{
++			throw std::runtime_error("X-Apple-I-MD-RINFO has unexpected JSON type.");
++		}
++
++		if (out.machineID.empty() || out.oneTimePassword.empty())
++		{
++			throw std::runtime_error("get_headers returned empty machineID or oneTimePassword.");
++		}
++		return out;
++	}
++
++	std::shared_ptr<AnisetteData> FetchFromServer(const std::string& serverUrl, const CachedIdentity* existing)
++	{
++		std::string serverClientInfo = FetchClientInfo(serverUrl);
++		std::string provisioningClientInfo = serverClientInfo + " " + kDeviceDescription + " " + kSerialNumber;
++
++		AnisetteIdentity identity;
++		std::string adiPbB64;
++
++		if (existing && existing->serverUrl == serverUrl && existing->provisioningClientInfo == provisioningClientInfo)
++		{
++			identity.bytes = existing->identityKey;
++			adiPbB64 = existing->adiPbB64;
++			LogStage("cache_hit", "server=" + serverUrl);
++		}
++		else
++		{
++			LogStage("provision_start", "server=" + serverUrl);
++			identity = AnisetteIdentity::make();
++			adiPbB64 = ProvisionAgainstServer(serverUrl, identity);
++			SaveCachedIdentity({ serverUrl, identity.bytes, adiPbB64, provisioningClientInfo });
++		}
++
++		HeadersResult hdr = FetchHeaders(serverUrl, identity, adiPbB64);
++		if (hdr.rejected && hdr.rejectMessage.find("-45061") != std::string::npos)
++		{
++			LogStage("reprovision", "server=" + serverUrl + " reason=-45061");
++			identity = AnisetteIdentity::make();
++			adiPbB64 = ProvisionAgainstServer(serverUrl, identity);
++			SaveCachedIdentity({ serverUrl, identity.bytes, adiPbB64, provisioningClientInfo });
++			hdr = FetchHeaders(serverUrl, identity, adiPbB64);
++		}
++
++		if (hdr.rejected)
++		{
++			throw std::runtime_error("Anisette server rejected get_headers: " + hdr.rejectMessage);
++		}
++
++		std::time_t nowSec = std::time(nullptr);
++		TIMEVAL date = {};
++		date.tv_sec = static_cast<long>(nowSec);
++		date.tv_usec = 0;
++
++		LogStage("done", "server=" + serverUrl + " routingInfo=" + std::to_string(hdr.routingInfo) +
++			" midLen=" + std::to_string(hdr.machineID.size()) +
++			" otpLen=" + std::to_string(hdr.oneTimePassword.size()));
++
++		return std::make_shared<AnisetteData>(
++			hdr.machineID,
++			hdr.oneTimePassword,
++			identity.localUserID(),
++			hdr.routingInfo,
++			identity.deviceID(),
++			kSerialNumber,
++			kDeviceDescription,
++			date,
++			kLocale,
++			kTimeZone);
++	}
+ }
+ 
+ AnisetteDataManager* AnisetteDataManager::_instance = nullptr;
+ 
+ AnisetteDataManager* AnisetteDataManager::instance()
+ {
+-	if (_instance == 0)
++	if (_instance == nullptr)
+ 	{
+ 		_instance = new AnisetteDataManager();
+ 	}
+-
+ 	return _instance;
+ }
+ 
+@@ -131,436 +968,82 @@
+ {
+ }
+ 
+-#define JUMP_INSTRUCTION_SIZE 5 // 0x86 jump instruction is 5 bytes total (opcode + 4 byte address).
+-
+ bool AnisetteDataManager::LoadiCloudDependencies()
+ {
+-	wchar_t* programFilesCommonDirectory;
+-	SHGetKnownFolderPath(FOLDERID_ProgramFilesCommon, 0, NULL, &programFilesCommonDirectory);
+-
+-	fs::path appleDirectoryPath(programFilesCommonDirectory);
+-	appleDirectoryPath.append("Apple");
+-
+-	fs::path internetServicesDirectoryPath(appleDirectoryPath);
+-	internetServicesDirectoryPath.append("Internet Services");
+-
+-	fs::path iCloudMainPath(internetServicesDirectoryPath);
+-	iCloudMainPath.append("iCloud_main.dll");
+-
+-	HINSTANCE iCloudMain = LoadLibrary(iCloudMainPath.c_str());
+-	if (iCloudMain == NULL)
+-	{
+-		return false;
+-	}
+-
+-	// Retrieve known exported function address to provide reference point for accessing private functions.
+-	uintptr_t exportedFunctionAddress = (uintptr_t)GetProcAddress(iCloudMain, "PL_FreeArenaPool");
+-	size_t exportedFunctionDisassembledOffset = 0x1aa2a0;
+-
+-
+-	/* Reprovision Anisette Function */
+-
+-	size_t anisetteFunctionDisassembledOffset = 0x241ee0;
+-	size_t difference = anisetteFunctionDisassembledOffset - 0x1aa2a0;
+-
+-	CopyAnisetteData = (COPYANISETTEDATAFUNC)(exportedFunctionAddress + difference);
+-	if (CopyAnisetteData == NULL)
+-	{
+-		return false;
+-	}
+-
+-
+-	/* Anisette Data Functions */
+-
+-	size_t clientInfoFunctionDisassembledOffset = 0x23e730;
+-	size_t clientInfoFunctionRelativeOffset = clientInfoFunctionDisassembledOffset - exportedFunctionDisassembledOffset;
+-	GetClientInfo = (CLIENTINFOFUNC)(exportedFunctionAddress + clientInfoFunctionRelativeOffset);
+-
+-	size_t deviceIDFunctionDisassembledOffset = 0x23d8b0;
+-	size_t deviceIDFunctionRelativeOffset = deviceIDFunctionDisassembledOffset - exportedFunctionDisassembledOffset;
+-	GetDeviceID = (GETOBJECTFUNC)(exportedFunctionAddress + deviceIDFunctionRelativeOffset);
+-
+-	size_t localUserIDFunctionDisassembledOffset = 0x23db30;
+-	size_t localUserIDFunctionRelativeOffset = localUserIDFunctionDisassembledOffset - exportedFunctionDisassembledOffset;
+-	GetLocalUserID = (GETOBJECTFUNC)(exportedFunctionAddress + localUserIDFunctionRelativeOffset);
+-
+-	if (GetClientInfo == NULL || GetDeviceID == NULL || GetLocalUserID == NULL)
+-	{
+-		return false;
+-	}
+-
+-	#if SPOOF_MAC
+-
+-	{
+-		/** Client Info Swizzling */
+-
+-		int64_t* targetFunction = (int64_t*)GetClientInfo;
+-		int64_t* replacementFunction = (int64_t*)& ALTClientInfoReplacementFunction;
+-
+-		SYSTEM_INFO system;
+-		GetSystemInfo(&system);
+-		int pageSize = system.dwAllocationGranularity;
+-
+-		uintptr_t startAddress = (uintptr_t)targetFunction;
+-		uintptr_t endAddress = startAddress + 1;
+-		uintptr_t pageStart = startAddress & -pageSize;
+-
+-		// Mark page containing the target function implementation as writable so we can inject our own instruction.
+-		DWORD permissions = 0;
+-		BOOL value = VirtualProtect((LPVOID)pageStart, endAddress - pageStart, PAGE_EXECUTE_READWRITE, &permissions);
+-
+-		if (!value)
+-		{
+-			return false;
+-		}
+-
+-		int32_t jumpOffset = (int64_t)replacementFunction - ((int64_t)targetFunction + JUMP_INSTRUCTION_SIZE); // Add jumpInstructionSize because offset is relative to _next_ instruction.
+-
+-		// Construct jump instruction.
+-		// Jump doesn't return execution to target function afterwards, allowing us to completely replace the implementation.
+-		char instruction[5];
+-		instruction[0] = '\xE9'; // E9 = "Jump near (relative)" opcode
+-		((int32_t*)(instruction + 1))[0] = jumpOffset; // Next 4 bytes = jump offset
+-
+-		// Replace first instruction in target target function with our unconditional jump to replacement function.
+-		char* functionImplementation = (char*)targetFunction;
+-		for (int i = 0; i < JUMP_INSTRUCTION_SIZE; i++)
+-		{
+-			functionImplementation[i] = instruction[i];
+-		}
+-	}
+-
+-	{
+-		/** Device ID Swizzling */
+-
+-		int64_t* targetFunction = (int64_t*)GetDeviceID;
+-		int64_t* replacementFunction = (int64_t*)& ALTDeviceIDReplacementFunction;
+-
+-		SYSTEM_INFO system;
+-		GetSystemInfo(&system);
+-		int pageSize = system.dwAllocationGranularity;
+-
+-		uintptr_t startAddress = (uintptr_t)targetFunction;
+-		uintptr_t endAddress = startAddress + 1;
+-		uintptr_t pageStart = startAddress & -pageSize;
+-
+-		// Mark page containing the target function implementation as writable so we can inject our own instruction.
+-		DWORD permissions = 0;
+-		BOOL value = VirtualProtect((LPVOID)pageStart, endAddress - pageStart, PAGE_EXECUTE_READWRITE, &permissions);
+-
+-		if (!value)
+-		{
+-			return false;
+-		}
+-
+-		int32_t jumpOffset = (int64_t)replacementFunction - ((int64_t)targetFunction + JUMP_INSTRUCTION_SIZE); // Add jumpInstructionSize because offset is relative to _next_ instruction.
+-
+-		// Construct jump instruction.
+-		// Jump doesn't return execution to target function afterwards, allowing us to completely replace the implementation.
+-		char instruction[5];
+-		instruction[0] = '\xE9'; // E9 = "Jump near (relative)" opcode
+-		((int32_t*)(instruction + 1))[0] = jumpOffset; // Next 4 bytes = jump offset
+-
+-		// Replace first instruction in target target function with our unconditional jump to replacement function.
+-		char* functionImplementation = (char*)targetFunction;
+-		for (int i = 0; i < JUMP_INSTRUCTION_SIZE; i++)
+-		{
+-			functionImplementation[i] = instruction[i];
+-		}
+-	}
+-
+-	#endif
++	return true;
+ }
+ 
+ bool AnisetteDataManager::LoadDependencies()
+ {
+-	fs::path appleFolderPath(AltServerApp::instance()->appleFolderPath());
+-	if (!fs::exists(appleFolderPath))
+-	{
+-		throw AnisetteError(AnisetteErrorCode::iTunesNotInstalled);
+-	}
+-
+-	fs::path internetServicesDirectoryPath(AltServerApp::instance()->internetServicesFolderPath());
+-	if (!fs::exists(internetServicesDirectoryPath))
+-	{
+-		throw AnisetteError(AnisetteErrorCode::iCloudNotInstalled);
+-	}
+-
+-	fs::path aosKitPath(internetServicesDirectoryPath);
+-	aosKitPath.append("AOSKit.dll");
+-
+-	if (!fs::exists(aosKitPath))
+-	{
+-		throw AnisetteError(AnisetteErrorCode::MissingAOSKit);
+-	}
+-
+-	fs::path applicationSupportDirectoryPath(AltServerApp::instance()->applicationSupportFolderPath());
+-	if (!fs::exists(applicationSupportDirectoryPath))
+-	{
+-		throw AnisetteError(AnisetteErrorCode::MissingApplicationSupportFolder);
+-	}
+-
+-	fs::path objcPath(applicationSupportDirectoryPath);
+-	objcPath.append("objc.dll");
+-
+-	if (!fs::exists(objcPath))
+-	{
+-		throw AnisetteError(AnisetteErrorCode::MissingObjc);
+-	}
+-
+-	fs::path foundationPath(applicationSupportDirectoryPath);
+-	foundationPath.append("Foundation.dll");
+-
+-	if (!fs::exists(foundationPath))
+-	{
+-		throw AnisetteError(AnisetteErrorCode::MissingFoundation);
+-	}
+-
+-	BOOL result = SetCurrentDirectory(applicationSupportDirectoryPath.c_str());
+-	DWORD dwError = GetLastError();
+-
+-	HINSTANCE objcLibrary = LoadLibrary(objcPath.c_str());
+-	HINSTANCE foundationLibrary = LoadLibrary(foundationPath.c_str());
+-	HINSTANCE AOSKit = LoadLibrary(aosKitPath.c_str());
+-	
+-	dwError = GetLastError();
+-
+-	if (objcLibrary == NULL || AOSKit == NULL || foundationLibrary == NULL)
+-	{
+-		char buffer[256];
+-		FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, GetLastError(), 
+-			MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), buffer, 256, NULL);
+-
+-		throw AnisetteError(AnisetteErrorCode::InvalidiTunesInstallation, { {NSLocalizedDescriptionKey, buffer} });
+-	}
+-
+-	/* Objective-C runtime functions */
+-
+-	objc_getClass = (GETCLASSFUNC)GetProcAddress(objcLibrary, "objc_getClass");
+-	sel_registerName = (REGISTERSELFUNC)GetProcAddress(objcLibrary, "sel_registerName");
+-	objc_msgSend = (SENDMSGFUNC)GetProcAddress(objcLibrary, "objc_msgSend");
+-
+-	class_copyMethodList = (COPYMETHODLISTFUNC)GetProcAddress(objcLibrary, "class_copyMethodList");
+-	method_getName = (GETMETHODNAMEFUNC)GetProcAddress(objcLibrary, "method_getName");
+-	sel_getName = (GETSELNAMEFUNC)GetProcAddress(objcLibrary, "sel_getName");
+-	object_getClass = (GETOBJCCLASSFUNC)GetProcAddress(objcLibrary, "object_getClass");
+-
+-	if (objc_getClass == NULL)
+-	{
+-		throw AnisetteError(AnisetteErrorCode::InvalidiTunesInstallation);
+-	}
+-
+-	if (!this->LoadiCloudDependencies())
+-	{
+-		return false;
+-	}
+-
+-	this->loadedDependencies = true;
+-
++	loadedDependencies = true;
+ 	return true;
+ }
+ 
+ std::shared_ptr<AnisetteData> AnisetteDataManager::FetchAnisetteData()
+ {
+-	if (!this->loadedDependencies)
+-	{
+-		this->LoadDependencies();
+-	}
+-
+-	if (GetClientInfo == NULL || GetDeviceID == NULL || GetLocalUserID == NULL)
+-	{
+-		return NULL;
+-	}
+-
+-	std::shared_ptr<AnisetteData> anisetteData = NULL;
+-
+-	this->ReprovisionDevice([&anisetteData]() {
+-		// Device is temporarily provisioned as a Mac, so access anisette data now.
+-
+-		ObjcObject* NSString = (ObjcObject*)objc_getClass("NSString");
+-		id stringInit = sel_registerName("stringWithUTF8String:");
+-
+-		/* One-Time Pasword */
+-		ObjcObject* dsidString = (ObjcObject*)((id(*)(id, SEL, const char*))objc_msgSend)(NSString, stringInit, "-2");
+-		ObjcObject* machineIDKey = (ObjcObject*)((id(*)(id, SEL, const char*))objc_msgSend)(NSString, stringInit, "X-Apple-MD-M");
+-		ObjcObject* otpKey = (ObjcObject*)((id(*)(id, SEL, const char*))objc_msgSend)(NSString, stringInit, "X-Apple-MD");
+-
+-		ObjcObject* AOSUtilities = (ObjcObject*)objc_getClass("AOSUtilities");
+-		ObjcObject* headers = (ObjcObject*)((id(*)(id, SEL, id))objc_msgSend)(AOSUtilities, sel_registerName("retrieveOTPHeadersForDSID:"), dsidString);
+-
+-		ObjcObject* machineID = (ObjcObject*)((id(*)(id, SEL, id))objc_msgSend)(headers, sel_registerName("objectForKey:"), machineIDKey);
+-		ObjcObject* otp = (ObjcObject*)((id(*)(id, SEL, id))objc_msgSend)(headers, sel_registerName("objectForKey:"), otpKey);
+-
+-		if (otp == NULL || machineID == NULL)
+-		{
+-			return;
+-		}
+-
+-		odslog("OTP: " << otp->description() << " MachineID: " << machineID->description());
+-
+-		/* Device Hardware */
+-
+-		ObjcObject* deviceDescription = (ObjcObject*)GetClientInfo(NULL);
+-		ObjcObject* deviceID = (ObjcObject*)GetDeviceID();
+-		ObjcObject* localUserID = (ObjcObject*)GetLocalUserID();
+-
+-		if (deviceDescription == NULL || deviceID == NULL)
+-		{
+-			return;
+-		}
+-
+-		std::string deviceSerialNumber = "C02LKHBBFD57";
+-
+-		if (localUserID == NULL)
+-		{
+-			return;
+-		}
+-
+-		FILETIME systemTime;
+-		GetSystemTimeAsFileTime(&systemTime);
+-
+-		TIMEVAL date;
+-		convert_filetime(&date, &systemTime);
+-
+-		anisetteData = std::make_shared<AnisetteData>(
+-			machineID->description(),
+-			otp->description(),
+-			localUserID->description(),
+-			84215040,
+-			deviceID->description(),
+-			deviceSerialNumber,
+-			deviceDescription->description(),
+-			date,
+-			"en_US",
+-			"PST");
+-
+-		odslog(*anisetteData);
+-	});
+-
+-	return anisetteData;
++	std::lock_guard<std::mutex> lock(g_anisetteMutex);
++	LoadDependencies();
++
++	CachedIdentity cached;
++	bool hasCached = LoadCachedIdentity(cached);
++	std::string failedUrl;
++	std::string lastError;
++
++	if (hasCached)
++	{
++		try
++		{
++			return FetchFromServer(cached.serverUrl, &cached);
++		}
++		catch (const std::exception& ex)
++		{
++			failedUrl = cached.serverUrl;
++			lastError = ex.what();
++			LogStage("preferred_failed", "server=" + failedUrl + " err=" + lastError);
++		}
++	}
++
++	auto servers = FetchServers();
++	for (const auto& serverUrl : servers)
++	{
++		if (serverUrl == failedUrl) continue;
++		try
++		{
++			return FetchFromServer(serverUrl, hasCached ? &cached : nullptr);
++		}
++		catch (const std::exception& ex)
++		{
++			lastError = ex.what();
++			LogStage("server_failed", "server=" + serverUrl + " err=" + lastError);
++		}
++	}
++
++	LogStage("all_failed", lastError);
++	throw std::runtime_error("All remote Anisette v3 servers failed. Last error: " + lastError);
+ }
+ 
+ bool AnisetteDataManager::ReprovisionDevice(std::function<void(void)> provisionCallback)
+ {
+-#if !SPOOF_MAC
+ 	provisionCallback();
+ 	return true;
+-#else
+-	std::string adiDirectoryPath = "C:\\ProgramData\\Apple Computer\\iTunes\\adi";
+-
+-	/* Start Provisioning */
+-
+-	// Move iCloud's ADI files (so we don't mess with them).
+-	for (const auto& entry : fs::directory_iterator(adiDirectoryPath))
+-	{
+-		if (entry.path().extension() == ".pb")
+-		{
+-			fs::path backupPath = entry.path();
+-			backupPath += ".icloud";
+-
+-			fs::rename(entry.path(), backupPath);
+-		}
+-	}
+-
+-	// Copy existing AltServer .pb files into original location to reuse the MID.
+-	for (const auto& entry : fs::directory_iterator(adiDirectoryPath))
+-	{
+-		if (entry.path().extension() == ".altserver")
+-		{
+-			fs::path path = entry.path();
+-			path.replace_extension();
+-
+-			fs::rename(entry.path(), path);
+-		}
+-	}
+-
+-	auto cleanUp = [adiDirectoryPath]() {
+-		/* Finish Provisioning */
+-
+-		// Backup AltServer ADI files.
+-		for (const auto& entry : fs::directory_iterator(adiDirectoryPath))
+-		{
+-			// Backup AltStore file
+-			if (entry.path().extension() == ".pb")
+-			{
+-				fs::path backupPath = entry.path();
+-				backupPath += ".altserver";
+-
+-				fs::rename(entry.path(), backupPath);
+-			}
+-		}
+-
+-		// Copy iCloud ADI files back to original location.
+-		for (const auto& entry : fs::directory_iterator(adiDirectoryPath))
+-		{
+-			if (entry.path().extension() == ".icloud")
+-			{
+-				// Move backup file to original location
+-				fs::path path = entry.path();
+-				path.replace_extension();
+-
+-				fs::rename(entry.path(), path);
+-
+-				odslog("Copying iCloud file from: " << entry.path().string() << " to: " << path.string());
+-			}
+-		}
+-	};
+-
+-	// Calling CopyAnisetteData implicitly generates new anisette data,
+-	// using the new client info string we injected.
+-	ObjcObject* error = NULL;
+-	ObjcObject* anisetteDictionary = (ObjcObject*)CopyAnisetteData(NULL, 0x1, &error);
+-
+-	try
+-	{
+-		if (anisetteDictionary == NULL)
+-		{
+-			odslog("Reprovision Error:" << ((ObjcObject*)error)->description());
+-
+-			ObjcObject* localizedDescription = (ObjcObject*)((id(*)(id, SEL))objc_msgSend)(error, sel_registerName("localizedDescription"));
+-			if (localizedDescription)
+-			{
+-				int errorCode = ((int(*)(id, SEL))objc_msgSend)(error, sel_registerName("code"));
+-				throw LocalizedError(errorCode, localizedDescription->description());
+-			}
+-			else
+-			{
+-				throw ServerError(ServerErrorCode::InvalidAnisetteData);
+-			}
+-		}
+-
+-		odslog("Reprovisioned Anisette:" << anisetteDictionary->description());
+-
+-		AltServerApp::instance()->setReprovisionedDevice(true);
+-
+-		// Call callback while machine is provisioned for AltServer.
+-		provisionCallback();
+-	}
+-	catch (std::exception &exception)
+-	{
+-		cleanUp();
+-
+-		throw;
+-	}
+-
+-	cleanUp();
+-
+-	return true;
+-#endif
+ }
+ 
+ bool AnisetteDataManager::ResetProvisioning()
+ {
+-	std::string adiDirectoryPath = "C:\\ProgramData\\Apple Computer\\iTunes\\adi";
+-
+-	// Remove existing AltServer .pb files so we can create new ones next time we provision this device.
+-	for (const auto& entry : fs::directory_iterator(adiDirectoryPath))
+-	{
+-		if (entry.path().extension() == ".altserver")
+-		{
+-			fs::remove(entry.path());
+-		}
+-	}
+-
+-	return true;
+-}+	std::lock_guard<std::mutex> lock(g_anisetteMutex);
++	try
++	{
++		fs::path path = GetIdentityPath();
++		if (fs::exists(path))
++		{
++			fs::remove(path);
++			LogStage("reset", "Removed AnisetteIdentity-Patched.json");
++		}
++		return true;
++	}
++	catch (const std::exception& ex)
++	{
++		LogStage("reset_error", ex.what());
++		return false;
++	}
++}
