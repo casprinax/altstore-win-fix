@@ -1,0 +1,78 @@
+diff --git a/AltServer/AltServer.cpp b/AltServer/AltServer.cpp
+--- a/AltServer/AltServer.cpp
++++ b/AltServer/AltServer.cpp
+@@ -30,6 +30,8 @@
+ #include "Error.hpp"
+ 
+ #include "AltServerApp.h"
++#include "AnisetteDataManager.h"
++#include "AnisetteData.h"
+ 
+ #include <pplx/pplxtasks.h>
+ 
+@@ -132,6 +134,65 @@
+ 	_In_ int       nCmdShow
+ )
+ {
++	LPWSTR fullCmd = GetCommandLineW();
++	if (fullCmd != nullptr && wcsstr(fullCmd, L"--test-anisette") != nullptr)
++	{
++		std::ostringstream report;
++		int exitCode = 1;
++		try
++		{
++			auto data = AnisetteDataManager::instance()->FetchAnisetteData();
++			if (!data)
++			{
++				report << "RESULT=FAIL\r\nERROR=FetchAnisetteData returned null\r\n";
++			}
++			else
++			{
++				bool ok = !data->machineID().empty() &&
++				          !data->oneTimePassword().empty() &&
++				          !data->localUserID().empty() &&
++				          !data->deviceUniqueIdentifier().empty() &&
++				          data->routingInfo() != 0;
++				report << "RESULT=" << (ok ? "PASS" : "FAIL") << "\r\n"
++				       << "routingInfo=" << data->routingInfo() << "\r\n"
++				       << "deviceDescription=" << data->deviceDescription() << "\r\n"
++				       << "deviceSerialNumber=" << data->deviceSerialNumber() << "\r\n"
++				       << "locale=" << data->locale() << "\r\n"
++				       << "timeZone=" << data->timeZone() << "\r\n"
++				       << "machineID_len=" << data->machineID().size() << " (redacted)\r\n"
++				       << "oneTimePassword_len=" << data->oneTimePassword().size() << " (redacted)\r\n"
++				       << "localUserID_len=" << data->localUserID().size() << " (redacted)\r\n"
++				       << "deviceUniqueIdentifier_len=" << data->deviceUniqueIdentifier().size() << " (redacted)\r\n";
++				exitCode = ok ? 0 : 1;
++			}
++		}
++		catch (const std::exception& ex)
++		{
++			report << "RESULT=FAIL\r\nERROR=" << ex.what() << "\r\n";
++			exitCode = 1;
++		}
++
++		std::string outStr = report.str();
++		wchar_t exeBuf[MAX_PATH] = {};
++		DWORD exeLen = GetModuleFileNameW(NULL, exeBuf, MAX_PATH);
++		if (exeLen > 0 && exeLen < MAX_PATH)
++		{
++			std::wstring reportPath = std::wstring(exeBuf, exeLen);
++			size_t slash = reportPath.find_last_of(L"\\/");
++			if (slash != std::wstring::npos) reportPath = reportPath.substr(0, slash + 1);
++			reportPath += L"altserver-anisette-test.txt";
++			std::ofstream ofs(reportPath, std::ios::binary | std::ios::trunc);
++			ofs.write(outStr.data(), static_cast<std::streamsize>(outStr.size()));
++		}
++		HANDLE hStdOut = GetStdHandle(STD_OUTPUT_HANDLE);
++		if (hStdOut != NULL && hStdOut != INVALID_HANDLE_VALUE)
++		{
++			DWORD written = 0;
++			WriteFile(hStdOut, outStr.data(), static_cast<DWORD>(outStr.size()), &written, NULL);
++		}
++		return exitCode;
++	}
++
+ 	WNDCLASSEX wcex;
+ 
+ 	wcex.cbSize = sizeof(WNDCLASSEX);
