@@ -9,16 +9,17 @@ diff --git a/AltServer/AltServer.cpp b/AltServer/AltServer.cpp
  #include <windows.h>
  #include <windowsx.h>
  #include <stdlib.h>
-@@ -30,6 +31,8 @@
+@@ -30,6 +31,9 @@
  #include "Error.hpp"
  
  #include "AltServerApp.h"
 +#include "AnisetteDataManager.h"
 +#include "AnisetteData.h"
++extern bool decompress(const uint8_t* input, size_t input_size, std::vector<uint8_t>& output);
  
  #include <pplx/pplxtasks.h>
  
-@@ -132,6 +135,65 @@
+@@ -132,6 +136,80 @@
  	_In_ int       nCmdShow
  )
  {
@@ -27,6 +28,21 @@ diff --git a/AltServer/AltServer.cpp b/AltServer/AltServer.cpp
 +	{
 +		std::ostringstream report;
 +		int exitCode = 1;
++		bool gzipOk = false;
++		{
++			static const uint8_t kTestGzip[] = {
++				0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x0a, 0x73, 0xcc,
++				0x29, 0x09, 0x2e, 0xc9, 0x2f, 0x4a, 0xd5, 0x4d, 0xaf, 0xca, 0x2c, 0xd0,
++				0xcd, 0xcf, 0x06, 0x00, 0x03, 0x6a, 0x9b, 0x5d, 0x10, 0x00, 0x00, 0x00
++			};
++			std::vector<uint8_t> inflated;
++			if (decompress(kTestGzip, sizeof(kTestGzip), inflated))
++			{
++				std::string inflatedStr(inflated.begin(), inflated.end());
++				gzipOk = (inflatedStr == "AltStore-gzip-ok");
++			}
++		}
++		report << "GZIP_DECOMPRESS=" << (gzipOk ? "PASS" : "FAIL") << "\r\n";
 +		try
 +		{
 +			auto data = AnisetteDataManager::instance()->FetchAnisetteData();
@@ -51,7 +67,7 @@ diff --git a/AltServer/AltServer.cpp b/AltServer/AltServer.cpp
 +				       << "oneTimePassword_len=" << data->oneTimePassword().size() << " (redacted)\r\n"
 +				       << "localUserID_len=" << data->localUserID().size() << " (redacted)\r\n"
 +				       << "deviceUniqueIdentifier_len=" << data->deviceUniqueIdentifier().size() << " (redacted)\r\n";
-+				exitCode = ok ? 0 : 1;
++				exitCode = (gzipOk && ok) ? 0 : 1;
 +			}
 +		}
 +		catch (const std::exception& ex)
