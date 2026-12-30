@@ -1,0 +1,98 @@
+diff --git a/AltSign/AppleAPI.cpp b/AltSign/AppleAPI.cpp
+--- a/AltSign/AppleAPI.cpp
++++ b/AltSign/AppleAPI.cpp
+@@ -61,46 +61,60 @@
+ 
+ bool decompress(const uint8_t* input, size_t input_size, std::vector<uint8_t>& output)
+ {
+-    auto decompressor = web::http::compression::builtin::make_decompressor(web::http::compression::builtin::algorithm::GZIP);
+-    
+-    // Need to guard against attempting to decompress when we're already finished or encountered an error!
+-    if (input == nullptr || input_size == 0)
++    output.clear();
++    if (input == nullptr || input_size == 0 || input_size > 0xFFFFFFFFu)
+     {
+         return false;
+     }
+-    
+-    size_t processed;
+-    size_t got;
+-    size_t inbytes = 0;
+-    size_t outbytes = 0;
+-    bool done;
+-    
+-    try
+-    {
+-        output.resize(input_size * 3);
+-        do
+-        {
+-            if (inbytes)
+-            {
+-                output.resize(output.size() + (std::max)(input_size, static_cast<size_t>(1024)));
+-            }
+-            got = decompressor->decompress(input + inbytes,
+-                                             input_size - inbytes,
+-                                             output.data() + outbytes,
+-                                             output.size() - outbytes,
+-                                           web::http::compression::operation_hint::is_last,
+-                                             processed,
+-                                             done);
+-            inbytes += processed;
+-            outbytes += got;
+-        } while (got && !done);
+-        output.resize(outbytes);
+-    }
+-    catch (...)
++
++    constexpr size_t kMaxOutputBytes = 16 * 1024 * 1024;
++    constexpr size_t kChunkBytes = 16384;
++
++    z_stream zs = {};
++    zs.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(input));
++    zs.avail_in = static_cast<uInt>(input_size);
++
++    // 32 + MAX_WBITS auto-detects gzip (RFC 1952) and zlib streams.
++    if (inflateInit2(&zs, 32 + MAX_WBITS) != Z_OK)
+     {
+         return false;
+     }
+-    
++    struct ZStreamGuard
++    {
++        z_stream* stream;
++        ~ZStreamGuard() { inflateEnd(stream); }
++    } guard{ &zs };
++
++    int ret = Z_OK;
++    std::vector<uint8_t> chunk(kChunkBytes);
++    do
++    {
++        zs.next_out = chunk.data();
++        zs.avail_out = static_cast<uInt>(chunk.size());
++
++        ret = inflate(&zs, Z_NO_FLUSH);
++        if (ret != Z_OK && ret != Z_STREAM_END)
++        {
++            output.clear();
++            return false;
++        }
++
++        size_t produced = chunk.size() - zs.avail_out;
++        if (output.size() + produced > kMaxOutputBytes)
++        {
++            output.clear();
++            return false;
++        }
++        output.insert(output.end(), chunk.data(), chunk.data() + produced);
++
++        if (ret == Z_OK && produced == 0 && zs.avail_in == 0)
++        {
++            output.clear();
++            return false;
++        }
++    } while (ret != Z_STREAM_END);
++
++    output.resize(zs.total_out);
+     return true;
+ }
+ 
