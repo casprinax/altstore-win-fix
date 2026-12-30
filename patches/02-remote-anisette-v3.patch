@@ -1542,7 +1542,9 @@ diff --git a/AltServer/AnisetteDataManager.cpp b/AltServer/AnisetteDataManager.c
 -	}
 -
 -	return true;
--}+	std::lock_guard<std::mutex> lock(g_anisetteMutex);
+-}
+\ No newline at end of file
++	std::lock_guard<std::mutex> lock(g_anisetteMutex);
 +	try
 +	{
 +		fs::path path = GetIdentityPath();
