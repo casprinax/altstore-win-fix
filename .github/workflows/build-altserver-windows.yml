@@ -65,7 +65,8 @@ jobs:
             'patches\01-auth-headers.patch',
             'patches\02-remote-anisette-v3.patch',
             'patches\03-test-anisette-cli.patch',
-            'patches\04-tray-icon-tooltip.patch'
+            'patches\04-tray-icon-tooltip.patch',
+            'patches\05-zlib-gzip-decompress.patch'
           )
           foreach ($pf in $patchFiles) {
             $hash = (Get-FileHash $pf -Algorithm SHA256).Hash.ToLower()
